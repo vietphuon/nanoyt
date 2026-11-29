@@ -727,6 +727,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
     private let scroll = NSScrollView()
     private let table = NSTableView()
     private var results: [SearchResult] = []
+    private var previousApp: NSRunningApplication?
 
     var onSelectURL: (String) -> Void = { _ in }
     var onSearch: (String) -> Void = { _ in }
@@ -734,12 +735,12 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
     override init() {
         panel = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 84),
-            styleMask: [.nonactivatingPanel, .borderless],
+            styleMask: [.borderless],
             backing: .buffered, defer: false
         )
         super.init()
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -823,14 +824,23 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
 
         panel.contentView = bg
         panel.onKey = { [weak self] event in self?.handleKey(event) ?? false }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            self?.hide(restoreFocus: false)
+        }
     }
 
     func toggle() {
-        if panel.isVisible { hide(); return }
+        if panel.isVisible { hide(restoreFocus: true); return }
         show()
     }
 
     func show() {
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = front
+        }
         results = []
         table.reloadData()
         scroll.isHidden = true
@@ -851,13 +861,21 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         let x = scr.midX - panel.frame.width / 2
         let y = scr.maxY - 170
         panel.setFrameOrigin(NSPoint(x: x, y: y))
+        // Accessory apps (LSUIElement) can activate over Full-Screen Spaces without switching Spaces.
+        panel.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(input)
         input.currentEditor()?.selectAll(nil)
     }
 
-    func hide() {
+    func hide(restoreFocus: Bool = true) {
+        guard panel.isVisible else { return }
         panel.orderOut(nil)
+        if restoreFocus, let prev = previousApp,
+           prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            prev.activate()
+        }
     }
 
     func setSearching(_ active: Bool, error: String? = nil) {
@@ -1012,7 +1030,7 @@ final class PlayerController {
             backing: .buffered, defer: false
         )
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
@@ -1028,6 +1046,13 @@ final class PlayerController {
 
         videoView.playerLayer.player = player
         player.automaticallyWaitsToMinimizeStalling = true
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.panel.isVisible else { return }
+            self.panel.orderFrontRegardless()
+        }
 
         wireCallbacks()
         wireMediaKeys()
@@ -1220,6 +1245,7 @@ final class PlayerController {
         }
 
         player.replaceCurrentItem(with: item)
+        panel.orderFrontRegardless()
         if seconds > 0.5 {
             player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
