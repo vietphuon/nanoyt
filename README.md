@@ -2,7 +2,7 @@
 
 The simplest native macOS floating YouTube player that stays visible over **native macOS Full-Screen Spaces**.
 
-One Swift file ([`nanoyt.swift`](nanoyt.swift)). `312 KB` `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
+One Swift file ([`nanoyt.swift`](nanoyt.swift)). `360 KB` `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
 
 ---
 
@@ -42,7 +42,7 @@ Measured playing a 2-hour YouTube lecture (`kCc8FmEb1nY`):
 - **Borderless floating player (`16:9` aspect-locked)**:
   - Drag anywhere, resize freely, or snap to any of the 4 screen corners (`↖ ↗ ↙ ↘` hover buttons or `1`–`4` keys).
 - **Minimal hover controls**:
-  - Play/Pause, seek bar, `±10s`, speed (`1x`, `1.25x`, `1.5x`, `2x`), quality toggle (`720p` default / `1080p`), mute, and close.
+  - Play/Pause, scrub bar with **YouTube chapter tick marks**, current chapter label + prev/next buttons (`[` / `]`), `±10s`, speed (`1x`, `1.25x`, `1.5x`, `2x`), quality toggle (`720p` default / `1080p`), on-demand **Subtitles (`CC`)**, mute, **volume slider**, and close.
 - **1-click Audio-only pill (`headphones` / `A`)**:
   - Drops the video decoder and collapses into a `280×48` floating pill over Full-Screen Spaces (`0.2%` CPU).
 - **macOS Now Playing (`MPRemoteCommandCenter`)**:
@@ -51,7 +51,7 @@ Measured playing a 2-hour YouTube lecture (`kCc8FmEb1nY`):
   ```zsh
   ./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --1080p --speed 1.5
   ```
-  Supported flags: `--play <url>`, `--1080p`, `--audio`, `--mute`, `--speed <1|1.25|1.5|2>`, `--seek <sec>`, `--corner <1..4>`.
+  Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--seek <sec>`, `--corner <1..4>`.
 
 ---
 
@@ -86,6 +86,9 @@ A template cask is included at [`Casks/nanoyt.rb`](Casks/nanoyt.rb) with `depend
 | `F8` / AirPods | Global | Play / Pause (macOS Now Playing) |
 | `Space` | Focused player | Play / Pause |
 | `←` / `→` | Focused player | Seek `-10s` / `+10s` |
+| `[` / `]` | Focused player | Previous / Next YouTube chapter |
+| `C` | Focused player | Toggle Subtitles (`CC`) |
+| `↑` / `↓` | Focused player | Volume `+10%` / `-10%` |
 | `1` `2` `3` `4` | Focused player | Snap to Top-Left / Top-Right / Bottom-Left / Bottom-Right |
 | `A` | Focused player | Toggle Video ↔ Audio-only pill |
 | `M` | Focused player | Mute / Unmute |

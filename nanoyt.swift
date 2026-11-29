@@ -33,7 +33,20 @@ struct VideoStream {
     let isMuxed: Bool
 }
 
+struct Chapter {
+    let start: Double
+    let end: Double
+    let title: String
+}
+
+struct CaptionCue {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
 struct TrackInfo {
+    let sourceURL: String
     let title: String
     let channel: String
     let duration: Double
@@ -43,6 +56,7 @@ struct TrackInfo {
     let directAudioURL: String?
     let fallbackMP4URL: String?
     let headers: [String: String]
+    let chapters: [Chapter]
 
     var hasDistinct1080: Bool {
         guard let v1080 = hls1080, v1080.height > 720 else { return false }
@@ -177,7 +191,7 @@ final class Extractor {
 
     func extract(url: String, completion: @escaping (Result<TrackInfo, Error>) -> Void) {
         // Project only the fields we need so yt-dlp skips megabytes of automatic_captions.
-        let template = "%(.{title,channel,uploader,duration,url,http_headers,formats})#j"
+        let template = "%(.{title,channel,uploader,duration,url,http_headers,formats,chapters})#j"
         runYTDLP(args: ["--no-playlist", "--no-warnings", "--print", template, url]) { result in
             switch result {
             case .failure(let err):
@@ -185,13 +199,55 @@ final class Extractor {
             case .success(let data):
                 autoreleasepool {
                     do {
-                        let info = try Self.parseTrack(data)
+                        let info = try Self.parseTrack(data, sourceURL: url)
                         completion(.success(info))
                     } catch {
                         completion(.failure(error))
                     }
                 }
             }
+        }
+    }
+
+    func fetchCaptions(url: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
+        guard let bin = findYTDLP() else {
+            completion(.failure(NSError(domain: "nanoyt", code: 1, userInfo: [NSLocalizedDescriptionKey: "yt-dlp not found"])))
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nanoyt-cc-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let outPrefix = dir.appendingPathComponent("sub").path
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.arguments = [
+                "--no-playlist", "--no-warnings", "--skip-download", "--ignore-no-formats-error",
+                "--write-subs", "--write-auto-subs", "--sub-lang", "en,en-US,en-orig",
+                "--sub-format", "vtt", "-o", outPrefix, url
+            ]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+            proc.environment = env
+            proc.standardOutput = Pipe()
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+
+            do { try proc.run() } catch { completion(.failure(error)); return }
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+
+            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            guard let vttURL = files.first(where: { $0.pathExtension == "vtt" }),
+                  let raw = try? String(contentsOf: vttURL, encoding: .utf8) else {
+                let errText = String(data: errData, encoding: .utf8) ?? ""
+                let msg = errText.contains("429") ? "Captions rate-limited (429)" : "No English captions available"
+                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])))
+                return
+            }
+            let cues = Self.parseVTT(raw)
+            completion(.success(cues))
         }
     }
 
@@ -262,7 +318,7 @@ final class Extractor {
         }
     }
 
-    private static func parseTrack(_ data: Data) throws -> TrackInfo {
+    private static func parseTrack(_ data: Data, sourceURL: String) throws -> TrackInfo {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "nanoyt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid yt-dlp JSON"])
         }
@@ -340,12 +396,88 @@ final class Extractor {
             throw NSError(domain: "nanoyt", code: 3, userInfo: [NSLocalizedDescriptionKey: "No playable H.264/AAC stream found"])
         }
 
+        let rawChapters = root["chapters"] as? [[String: Any]] ?? []
+        let chapters: [Chapter] = rawChapters.compactMap { c in
+            guard let title = c["title"] as? String else { return nil }
+            let start = (c["start_time"] as? Double) ?? Double(c["start_time"] as? Int ?? 0)
+            let end = (c["end_time"] as? Double) ?? Double(c["end_time"] as? Int ?? 0)
+            return Chapter(start: start, end: end, title: title)
+        }.sorted { $0.start < $1.start }
+
         return TrackInfo(
+            sourceURL: sourceURL,
             title: title, channel: channel, duration: duration,
             hls720: hls720, hls1080: hls1080,
             hlsAudioURL: hlsAudioURL, directAudioURL: directAudioURL,
-            fallbackMP4URL: fallbackMP4, headers: headers
+            fallbackMP4URL: fallbackMP4, headers: headers,
+            chapters: chapters
         )
+    }
+
+    private static func parseVTT(_ raw: String) -> [CaptionCue] {
+        func parseTimestamp(_ s: String) -> Double? {
+            let clean = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+            let parts = clean.split(separator: ":")
+            guard parts.count >= 2 else { return nil }
+            if parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]), let sec = Double(parts[2]) {
+                return h * 3600 + m * 60 + sec
+            }
+            if parts.count == 2, let m = Double(parts[0]), let sec = Double(parts[1]) {
+                return m * 60 + sec
+            }
+            return nil
+        }
+
+        func stripTags(_ s: String) -> String {
+            var out = ""
+            var inTag = false
+            for ch in s {
+                if ch == "<" { inTag = true; continue }
+                if ch == ">" { inTag = false; continue }
+                if !inTag { out.append(ch) }
+            }
+            return out
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&quot;", with: "\"")
+                .replacingOccurrences(of: "&#39;", with: "'")
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        var cues: [CaptionCue] = []
+        let lines = raw.components(separatedBy: .newlines)
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            if line.contains("-->") {
+                let halves = line.components(separatedBy: "-->")
+                if halves.count >= 2,
+                   let start = parseTimestamp(halves[0]),
+                   let end = parseTimestamp(halves[1].split(separator: " ").first.map(String.init) ?? "") {
+                    i += 1
+                    var textLines: [String] = []
+                    while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                        let cleaned = stripTags(lines[i])
+                        if !cleaned.isEmpty && textLines.last != cleaned {
+                            textLines.append(cleaned)
+                        }
+                        i += 1
+                    }
+                    // Skip 10ms YouTube ASR transition flashes.
+                    if (end - start) >= 0.05 && !textLines.isEmpty {
+                        let joined = textLines.suffix(2).joined(separator: "\n")
+                        if cues.last?.text != joined || (start - (cues.last?.end ?? 0)) > 0.2 {
+                            cues.append(CaptionCue(start: start, end: end, text: joined))
+                        }
+                    }
+                    continue
+                }
+            }
+            i += 1
+        }
+        return cues
     }
 
     private static func parseSearch(_ data: Data) throws -> [SearchResult] {
@@ -376,6 +508,23 @@ final class FloatingPanel: NSPanel {
     }
 }
 
+// MARK: - Chapter Tick Overlay for Scrubber
+
+final class ChapterTicksView: NSView {
+    var positions: [CGFloat] = [] { didSet { needsDisplay = true } }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil } // pass clicks through to NSSlider
+    override func draw(_ dirtyRect: NSRect) {
+        guard !positions.isEmpty else { return }
+        NSColor.white.withAlphaComponent(0.65).setFill()
+        let pad: CGFloat = 6
+        let usable = max(1, bounds.width - pad * 2)
+        for p in positions where p > 0.005 && p < 0.995 {
+            let x = pad + usable * p
+            NSRect(x: x, y: bounds.midY - 3, width: 1.5, height: 6).fill()
+        }
+    }
+}
+
 // MARK: - Hover Video Player View
 
 final class PlayerView: NSView {
@@ -384,12 +533,19 @@ final class PlayerView: NSView {
     private let topBar = NSView()
     private let bottomBar = NSView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let chapterRow = NSStackView()
+    private let chapterLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "0:00 / 0:00")
     private let scrubber = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let ticksView = ChapterTicksView()
     private let playBtn = NSButton()
     private let speedBtn = NSButton()
     private let qualityBtn = NSButton()
+    private let ccBtn = NSButton()
     private let muteBtn = NSButton()
+    private let volumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let captionBox = NSView()
+    private let captionLabel = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
     private let statusLabel = NSTextField(labelWithString: "")
 
@@ -397,14 +553,20 @@ final class PlayerView: NSView {
     var onPlayPause: () -> Void = {}
     var onSeekDelta: (Double) -> Void = { _ in }
     var onSeekTo: (Double) -> Void = { _ in }
+    var onPrevChapter: () -> Void = {}
+    var onNextChapter: () -> Void = {}
     var onCycleSpeed: () -> Void = {}
     var onToggleQuality: () -> Void = {}
+    var onToggleCaptions: () -> Void = {}
     var onToggleMute: () -> Void = {}
+    var onVolumeChange: (Float) -> Void = { _ in }
     var onToggleAudioOnly: () -> Void = {}
     var onSnap: (Corner) -> Void = { _ in }
     var onClose: () -> Void = {}
 
     private var duration: Double = 0
+    private var hasChapters = false
+    private var isHovered = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -416,6 +578,7 @@ final class PlayerView: NSView {
         playerLayer.videoGravity = .resizeAspect
         layer?.addSublayer(playerLayer)
 
+        setupCaptions()
         setupOverlay()
         setupSpinner()
 
@@ -423,6 +586,28 @@ final class PlayerView: NSView {
         addTrackingArea(area)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    private func setupCaptions() {
+        captionBox.wantsLayer = true
+        captionBox.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.74).cgColor
+        captionBox.layer?.cornerRadius = 6
+        captionBox.isHidden = true
+        addSubview(captionBox)
+
+        captionLabel.textColor = .white
+        captionLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        captionLabel.alignment = .center
+        captionLabel.maximumNumberOfLines = 2
+        captionLabel.lineBreakMode = .byTruncatingTail
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionBox.addSubview(captionLabel)
+        NSLayoutConstraint.activate([
+            captionLabel.leadingAnchor.constraint(equalTo: captionBox.leadingAnchor, constant: 9),
+            captionLabel.trailingAnchor.constraint(equalTo: captionBox.trailingAnchor, constant: -9),
+            captionLabel.topAnchor.constraint(equalTo: captionBox.topAnchor, constant: 4),
+            captionLabel.bottomAnchor.constraint(equalTo: captionBox.bottomAnchor, constant: -4)
+        ])
+    }
 
     private func iconBtn(_ symbol: String, size: CGFloat = 14, tip: String, action: Selector) -> NSButton {
         let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!, target: self, action: action)
@@ -480,65 +665,96 @@ final class PlayerView: NSView {
 
         // Bottom bar
         bottomBar.wantsLayer = true
-        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.70).cgColor
         overlay.addSubview(bottomBar)
 
+        let prevChapBtn = iconBtn("chevron.left", size: 10.5, tip: "Previous Chapter ([)", action: #selector(prevChapTap))
+        let nextChapBtn = iconBtn("chevron.right", size: 10.5, tip: "Next Chapter (])", action: #selector(nextChapTap))
+        chapterLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        chapterLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        chapterLabel.lineBreakMode = .byTruncatingTail
+        chapterLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        chapterRow.setViews([prevChapBtn, chapterLabel, nextChapBtn], in: .leading)
+        chapterRow.spacing = 6
+        chapterRow.alignment = .centerY
+        chapterRow.isHidden = true
+
+        let scrubWrap = NSView()
+        scrubWrap.translatesAutoresizingMaskIntoConstraints = false
         scrubber.target = self
         scrubber.action = #selector(scrubChanged(_:))
         scrubber.isContinuous = true
         scrubber.controlSize = .mini
+        scrubber.translatesAutoresizingMaskIntoConstraints = false
+        ticksView.translatesAutoresizingMaskIntoConstraints = false
+        scrubWrap.addSubview(scrubber)
+        scrubWrap.addSubview(ticksView)
+        NSLayoutConstraint.activate([
+            scrubWrap.heightAnchor.constraint(equalToConstant: 14),
+            scrubber.leadingAnchor.constraint(equalTo: scrubWrap.leadingAnchor),
+            scrubber.trailingAnchor.constraint(equalTo: scrubWrap.trailingAnchor),
+            scrubber.centerYAnchor.constraint(equalTo: scrubWrap.centerYAnchor),
+            ticksView.leadingAnchor.constraint(equalTo: scrubWrap.leadingAnchor),
+            ticksView.trailingAnchor.constraint(equalTo: scrubWrap.trailingAnchor),
+            ticksView.topAnchor.constraint(equalTo: scrubWrap.topAnchor),
+            ticksView.bottomAnchor.constraint(equalTo: scrubWrap.bottomAnchor)
+        ])
 
         timeLabel.textColor = NSColor.white.withAlphaComponent(0.85)
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let backBtn = iconBtn("gobackward.10", size: 14, tip: "Back 10s (←)", action: #selector(backTap))
+        let backBtn = iconBtn("gobackward.10", size: 13.5, tip: "Back 10s (←)", action: #selector(backTap))
         playBtn.target = self; playBtn.action = #selector(playTap)
         playBtn.isBordered = false; playBtn.contentTintColor = .white
-        playBtn.symbolConfiguration = .init(pointSize: 16, weight: .bold)
+        playBtn.symbolConfiguration = .init(pointSize: 15, weight: .bold)
         playBtn.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "Play/Pause")
-        let fwdBtn = iconBtn("goforward.10", size: 14, tip: "Forward 10s (→)", action: #selector(fwdTap))
+        let fwdBtn = iconBtn("goforward.10", size: 13.5, tip: "Forward 10s (→)", action: #selector(fwdTap))
 
-        speedBtn.title = "1x"
-        speedBtn.target = self; speedBtn.action = #selector(speedTap)
-        speedBtn.isBordered = false; speedBtn.wantsLayer = true
-        speedBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        speedBtn.layer?.cornerRadius = 4; speedBtn.contentTintColor = .white
-        speedBtn.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
-        speedBtn.toolTip = "Playback Speed"
-
-        qualityBtn.title = "720p"
-        qualityBtn.target = self; qualityBtn.action = #selector(qualityTap)
-        qualityBtn.isBordered = false; qualityBtn.wantsLayer = true
-        qualityBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        qualityBtn.layer?.cornerRadius = 4; qualityBtn.contentTintColor = .white
-        qualityBtn.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
-        qualityBtn.toolTip = "Toggle 720p / 1080p"
+        func stylePill(_ b: NSButton, title: String, tip: String, action: Selector) {
+            b.title = title; b.target = self; b.action = action
+            b.isBordered = false; b.wantsLayer = true
+            b.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            b.layer?.cornerRadius = 4; b.contentTintColor = .white
+            b.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+            b.toolTip = tip
+        }
+        stylePill(speedBtn, title: "1x", tip: "Playback Speed", action: #selector(speedTap))
+        stylePill(qualityBtn, title: "720p", tip: "Toggle 720p / 1080p", action: #selector(qualityTap))
+        stylePill(ccBtn, title: "CC", tip: "Toggle Subtitles (C)", action: #selector(ccTap))
 
         muteBtn.target = self; muteBtn.action = #selector(muteTap)
         muteBtn.isBordered = false; muteBtn.contentTintColor = .white
-        muteBtn.symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+        muteBtn.symbolConfiguration = .init(pointSize: 12.5, weight: .semibold)
         muteBtn.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Mute")
         muteBtn.toolTip = "Mute (M)"
+
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeChanged(_:))
+        volumeSlider.isContinuous = true
+        volumeSlider.controlSize = .mini
+        volumeSlider.toolTip = "Volume (↑/↓)"
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, speedBtn, qualityBtn, muteBtn])
-        controlsRow.spacing = 10
+        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, ccBtn, speedBtn, qualityBtn, muteBtn, volumeSlider])
+        controlsRow.spacing = 7
         controlsRow.alignment = .centerY
 
-        let vStack = NSStackView(views: [scrubber, controlsRow])
+        let vStack = NSStackView(views: [chapterRow, scrubWrap, controlsRow])
         vStack.orientation = .vertical
-        vStack.spacing = 4
+        vStack.spacing = 3
         vStack.alignment = .width
-        vStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 7, right: 10)
+        vStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 6, right: 10)
         vStack.translatesAutoresizingMaskIntoConstraints = false
         bottomBar.addSubview(vStack)
 
         NSLayoutConstraint.activate([
-            speedBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
-            qualityBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            ccBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            speedBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            qualityBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
+            volumeSlider.widthAnchor.constraint(equalToConstant: 48),
             vStack.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
             vStack.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
             vStack.topAnchor.constraint(equalTo: bottomBar.topAnchor),
@@ -571,6 +787,8 @@ final class PlayerView: NSView {
         ])
     }
 
+    private var bottomBarHeight: CGFloat { hasChapters ? 70 : 50 }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
@@ -579,14 +797,30 @@ final class PlayerView: NSView {
         CATransaction.commit()
         overlay.frame = bounds
         topBar.frame = NSRect(x: 0, y: bounds.height - 30, width: bounds.width, height: 30)
-        bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 52)
+        bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomBarHeight)
+        layoutCaptionBox()
+    }
+
+    private func layoutCaptionBox() {
+        guard !captionBox.isHidden else { return }
+        let maxW = max(120, bounds.width - 28)
+        captionLabel.preferredMaxLayoutWidth = maxW - 18
+        let fit = captionLabel.fittingSize
+        let w = min(maxW, fit.width + 18)
+        let h = fit.height + 8
+        let y: CGFloat = isHovered ? (bottomBarHeight + 8) : 12
+        captionBox.frame = NSRect(x: (bounds.width - w) / 2, y: y, width: w, height: h)
     }
 
     override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        layoutCaptionBox()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlay.animator().alphaValue = 1 }
     }
 
     override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        layoutCaptionBox()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.18; overlay.animator().alphaValue = 0 }
     }
 
@@ -596,8 +830,30 @@ final class PlayerView: NSView {
         statusLabel.isHidden = (message == nil || message!.isEmpty)
     }
 
-    func update(title: String, elapsed: Double, duration: Double, playing: Bool, speed: Float, quality: Quality, canToggle1080: Bool, muted: Bool) {
+    func setChapters(_ chapters: [Chapter], duration: Double) {
+        hasChapters = !chapters.isEmpty
+        chapterRow.isHidden = chapters.isEmpty
+        if duration > 0 {
+            ticksView.positions = chapters.map { CGFloat($0.start / duration) }
+        } else {
+            ticksView.positions = []
+        }
+        needsLayout = true
+    }
+
+    func setCaption(_ text: String?) {
+        if let text, !text.isEmpty {
+            captionLabel.stringValue = text
+            captionBox.isHidden = false
+            layoutCaptionBox()
+        } else {
+            captionBox.isHidden = true
+        }
+    }
+
+    func update(title: String, chapterText: String?, elapsed: Double, duration: Double, playing: Bool, speed: Float, quality: Quality, canToggle1080: Bool, ccOn: Bool, ccLoading: Bool, muted: Bool, volume: Float) {
         titleLabel.stringValue = title
+        if let chapterText { chapterLabel.stringValue = chapterText }
         self.duration = duration
         if !isScrubbing && duration > 0 {
             scrubber.doubleValue = min(1, max(0, elapsed / duration))
@@ -608,15 +864,23 @@ final class PlayerView: NSView {
         qualityBtn.title = quality.rawValue
         qualityBtn.isEnabled = canToggle1080
         qualityBtn.alphaValue = canToggle1080 ? 1.0 : 0.45
-        muteBtn.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", accessibilityDescription: "Mute")
+        ccBtn.title = ccLoading ? "…" : "CC"
+        ccBtn.layer?.backgroundColor = (ccOn ? NSColor.systemRed.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.18)).cgColor
+        let volSym = (muted || volume <= 0.001) ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
+        muteBtn.image = NSImage(systemSymbolName: volSym, accessibilityDescription: "Mute")
+        volumeSlider.doubleValue = muted ? 0 : Double(volume)
     }
 
     @objc private func playTap() { onPlayPause() }
     @objc private func backTap() { onSeekDelta(-10) }
     @objc private func fwdTap() { onSeekDelta(10) }
+    @objc private func prevChapTap() { onPrevChapter() }
+    @objc private func nextChapTap() { onNextChapter() }
     @objc private func speedTap() { onCycleSpeed() }
     @objc private func qualityTap() { onToggleQuality() }
+    @objc private func ccTap() { onToggleCaptions() }
     @objc private func muteTap() { onToggleMute() }
+    @objc private func volumeChanged(_ sender: NSSlider) { onVolumeChange(Float(sender.doubleValue)) }
     @objc private func audioTap() { onToggleAudioOnly() }
     @objc private func closeTap() { onClose() }
     @objc private func snapTap(_ sender: NSButton) {
@@ -1019,6 +1283,11 @@ final class PlayerController {
     private var speedIndex = 0
     private var savedVideoFrame: NSRect?
     private var isPlayingDesired = false
+    private var captionsEnabled = false
+    private var captionsLoading = false
+    private var captionsLoadedForURL: String?
+    private var captionCues: [CaptionCue] = []
+    private var captionBanner: String?
 
     init(hlsBridge: HLSBridge) {
         self.hlsBridge = hlsBridge
@@ -1063,9 +1332,13 @@ final class PlayerController {
         videoView.onPlayPause = { [weak self] in self?.togglePlayPause() }
         videoView.onSeekDelta = { [weak self] d in self?.seek(delta: d) }
         videoView.onSeekTo = { [weak self] t in self?.seek(to: t) }
+        videoView.onPrevChapter = { [weak self] in self?.stepChapter(-1) }
+        videoView.onNextChapter = { [weak self] in self?.stepChapter(1) }
         videoView.onCycleSpeed = { [weak self] in self?.cycleSpeed() }
         videoView.onToggleQuality = { [weak self] in self?.toggleQuality() }
+        videoView.onToggleCaptions = { [weak self] in self?.toggleCaptions() }
         videoView.onToggleMute = { [weak self] in self?.toggleMute() }
+        videoView.onVolumeChange = { [weak self] v in self?.setVolume(v) }
         videoView.onToggleAudioOnly = { [weak self] in self?.toggleAudioOnly() }
         videoView.onSnap = { [weak self] c in self?.snap(to: c) }
         videoView.onClose = { [weak self] in self?.stopAndClose() }
@@ -1081,6 +1354,8 @@ final class PlayerController {
             case 49: self.togglePlayPause(); return true       // Space
             case 123: self.seek(delta: -10); return true       // Left arrow
             case 124: self.seek(delta: 10); return true        // Right arrow
+            case 126: self.stepVolume(0.1); return true        // Up arrow
+            case 125: self.stepVolume(-0.1); return true       // Down arrow
             case 18: self.snap(to: .topLeft); return true      // 1
             case 19: self.snap(to: .topRight); return true     // 2
             case 20: self.snap(to: .bottomLeft); return true   // 3
@@ -1089,6 +1364,9 @@ final class PlayerController {
                 let ch = event.charactersIgnoringModifiers?.lowercased()
                 if ch == "m" { self.toggleMute(); return true }
                 if ch == "a" { self.toggleAudioOnly(); return true }
+                if ch == "c" { self.toggleCaptions(); return true }
+                if ch == "[" { self.stepChapter(-1); return true }
+                if ch == "]" { self.stepChapter(1); return true }
                 return false
             }
         }
@@ -1132,28 +1410,38 @@ final class PlayerController {
     }
 
     private func startTimeObserver() {
-        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         var ticks = 0
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.refreshUI()
             ticks += 1
-            if self.debugEnabled && ticks % 4 == 0 {
+            if self.debugEnabled && ticks % 8 == 0 {
                 let t = self.player.currentTime().seconds
                 let sz = self.player.currentItem?.presentationSize ?? .zero
                 let f = self.panel.frame
-                self.debugLog(String(format: "tick t=%.1fs rate=%.2fx mode=%@ q=%@ video=%dx%d panel=%dx%d@(%d,%d) muted=%@",
+                let chCount = self.track?.chapters.count ?? 0
+                let cueText = self.activeCaption(at: t.isFinite ? t : 0)?.replacingOccurrences(of: "\n", with: " ") ?? ""
+                self.debugLog(String(format: "tick t=%.1fs rate=%.2fx mode=%@ q=%@ video=%dx%d panel=%dx%d@(%d,%d) vol=%.2f ch=%d cues=%d cc=\"%@\"",
                     t.isFinite ? t : 0, self.player.rate, "\(self.mode)", self.quality.rawValue,
                     Int(sz.width), Int(sz.height), Int(f.width), Int(f.height), Int(f.origin.x), Int(f.origin.y),
-                    self.player.isMuted ? "yes" : "no"))
+                    self.player.volume, chCount, self.captionCues.count, String(cueText.prefix(40))))
             }
         }
     }
 
-    func open(url: String, preferredQuality: Quality = .p720, audioOnly: Bool = false) {
+    func open(url: String, preferredQuality: Quality = .p720, audioOnly: Bool = false, enableCC: Bool = false) {
         quality = preferredQuality
         if audioOnly && mode != .audioPill { setMode(.audioPill) }
         if !audioOnly && mode != .video { setMode(.video) }
+
+        captionCues = []
+        captionsLoadedForURL = nil
+        captionsLoading = false
+        captionBanner = nil
+        captionsEnabled = enableCC
+        videoView.setCaption(nil)
+        videoView.setChapters([], duration: 0)
 
         panel.orderFrontRegardless()
         videoView.setLoading(true, message: "Loading stream...")
@@ -1171,8 +1459,10 @@ final class PlayerController {
                     if self.quality == .p1080 && !info.hasDistinct1080 {
                         self.quality = .p720
                     }
+                    self.videoView.setChapters(info.chapters, duration: info.duration)
                     self.videoView.setLoading(false)
                     self.loadCurrentStream(seekTo: 0, autoPlay: true)
+                    if self.captionsEnabled { self.ensureCaptionsLoaded() }
                 }
             }
         }
@@ -1328,6 +1618,102 @@ final class PlayerController {
         refreshUI()
     }
 
+    func setVolume(_ v: Float) {
+        let clamped = min(1, max(0, v))
+        player.volume = clamped
+        if clamped > 0.001 && player.isMuted { player.isMuted = false }
+        refreshUI()
+    }
+
+    func stepVolume(_ delta: Float) {
+        let base: Float = player.isMuted ? 0 : player.volume
+        setVolume(base + delta)
+    }
+
+    func stepChapter(_ dir: Int) {
+        guard let chapters = track?.chapters, !chapters.isEmpty else { return }
+        let t = player.currentTime().seconds
+        let cur = activeChapterIndex(at: t.isFinite ? t : 0) ?? 0
+        if dir < 0 {
+            if t.isFinite && (t - chapters[cur].start) > 3.0 {
+                seek(to: chapters[cur].start)
+            } else {
+                seek(to: chapters[max(0, cur - 1)].start)
+            }
+        } else {
+            seek(to: chapters[min(chapters.count - 1, cur + 1)].start)
+        }
+    }
+
+    func toggleCaptions() {
+        captionsEnabled.toggle()
+        captionBanner = nil
+        if captionsEnabled {
+            ensureCaptionsLoaded()
+        } else {
+            videoView.setCaption(nil)
+        }
+        refreshUI()
+    }
+
+    private func ensureCaptionsLoaded() {
+        guard let url = track?.sourceURL, !captionsLoading else { return }
+        if captionsLoadedForURL == url { refreshUI(); return }
+        captionsLoading = true
+        refreshUI()
+        extractor.fetchCaptions(url: url) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.track?.sourceURL == url else { return }
+                self.captionsLoading = false
+                switch result {
+                case .success(let cues) where !cues.isEmpty:
+                    self.captionCues = cues
+                    self.captionsLoadedForURL = url
+                case .success:
+                    self.captionsEnabled = false
+                    self.showCaptionBanner("No captions available")
+                case .failure(let err):
+                    self.captionsEnabled = false
+                    self.showCaptionBanner(err.localizedDescription)
+                }
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func showCaptionBanner(_ msg: String) {
+        captionBanner = msg
+        videoView.setCaption(msg)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.captionBanner == msg else { return }
+            self.captionBanner = nil
+            self.refreshUI()
+        }
+    }
+
+    private func activeChapterIndex(at t: Double) -> Int? {
+        guard let chapters = track?.chapters, !chapters.isEmpty else { return nil }
+        var idx = 0
+        for (i, c) in chapters.enumerated() {
+            if c.start <= t + 0.25 { idx = i } else { break }
+        }
+        return idx
+    }
+
+    private func activeCaption(at t: Double) -> String? {
+        guard captionsEnabled, !captionCues.isEmpty else { return nil }
+        var lo = 0, hi = captionCues.count - 1
+        var hit: Int?
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let c = captionCues[mid]
+            if t < c.start { hi = mid - 1 }
+            else if t > c.end { lo = mid + 1 }
+            else { hit = mid; break }
+        }
+        return hit.map { captionCues[$0].text }
+    }
+
     func toggleAudioOnly() {
         let pos = player.currentTime().seconds
         let wasPlaying = player.rate > 0
@@ -1412,11 +1798,20 @@ final class PlayerController {
         let playing = player.rate > 0
         let speed = speeds[speedIndex]
         if mode == .video {
+            let chapterText: String?
+            if let chapters = track?.chapters, !chapters.isEmpty, let ci = activeChapterIndex(at: elapsed) {
+                chapterText = "\(ci + 1)/\(chapters.count) · \(chapters[ci].title)"
+            } else {
+                chapterText = nil
+            }
             videoView.update(
-                title: title, elapsed: elapsed, duration: dur,
+                title: title, chapterText: chapterText, elapsed: elapsed, duration: dur,
                 playing: playing, speed: speed, quality: quality,
-                canToggle1080: track?.hasDistinct1080 ?? false, muted: player.isMuted
+                canToggle1080: track?.hasDistinct1080 ?? false,
+                ccOn: captionsEnabled, ccLoading: captionsLoading,
+                muted: player.isMuted, volume: player.volume
             )
+            videoView.setCaption(captionBanner ?? activeCaption(at: elapsed))
         } else {
             pillView.update(
                 title: title, elapsed: elapsed, duration: dur,
@@ -1475,12 +1870,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         registerGlobalHotKey { [weak self] in self?.launcher.toggle() }
 
-        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--mute] [--speed 1.5] [--seek 30] [--corner 1..4]
+        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--seek 30] [--corner 1..4]
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--play"), idx + 1 < args.count {
             let url = args[idx + 1]
             let q: Quality = args.contains("--1080p") ? .p1080 : .p720
             let audio = args.contains("--audio")
+            let cc = args.contains("--cc")
             if args.contains("--mute") { playerCtrl.toggleMute() }
             if let si = args.firstIndex(of: "--speed"), si + 1 < args.count, let sp = Float(args[si + 1]) {
                 playerCtrl.setSpeed(sp)
@@ -1490,7 +1886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 playerCtrl.snap(to: corner)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.playerCtrl.open(url: url, preferredQuality: q, audioOnly: audio)
+                self?.playerCtrl.open(url: url, preferredQuality: q, audioOnly: audio, enableCC: cc)
                 if let sk = args.firstIndex(of: "--seek"), sk + 1 < args.count, let sec = Double(args[sk + 1]) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
                         self?.playerCtrl.seek(to: sec)
