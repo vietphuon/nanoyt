@@ -1,6 +1,6 @@
 cask "nanoyt" do
-  version "0.1.0"
-  sha256 "ff1b36fdc813733c70686ba9c632fa32d1b8fb5695fd070d3bbee9bdac7ec72b"
+  version "0.1.1"
+  sha256 "44590d819c856fe253466a9b453ced2895e055763b1b767004263c413e06257e"
 
   url "https://github.com/vietphuon/nanoyt/releases/download/v#{version}/NanoYT-#{version}.zip"
   name "NanoYT"

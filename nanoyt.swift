@@ -24,6 +24,32 @@ enum Corner: Int {
     case topLeft = 1, topRight = 2, bottomLeft = 3, bottomRight = 4
 }
 
+enum CookieBrowser: String, CaseIterable {
+    case off = ""
+    case chrome = "chrome"
+    case safari = "safari"
+    case brave = "brave"
+    case arc = "arc"
+    case firefox = "firefox"
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .chrome: return "Chrome"
+        case .safari: return "Safari"
+        case .brave: return "Brave"
+        case .arc: return "Arc"
+        case .firefox: return "Firefox"
+        }
+    }
+
+    private static let defaultsKey = "nanoyt.cookieBrowser"
+    static var current: CookieBrowser {
+        get { CookieBrowser(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .off }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
+    }
+}
+
 struct VideoStream {
     let url: String
     let width: Int
@@ -196,20 +222,16 @@ final class Extractor {
 
     func extract(url: String, completion: @escaping (Result<TrackInfo, Error>) -> Void) {
         // Project only the fields we need so yt-dlp skips megabytes of automatic_captions.
-        // Try visionos client first to get HLS streams directly without deno JS challenge overhead.
         let template = "%(.{title,channel,uploader,duration,url,http_headers,formats,chapters})#j"
-        let fastArgs = [
-            "--no-playlist", "--no-warnings", "--ignore-no-formats-error",
-            "--extractor-args", "youtube:player_client=visionos",
-            "--print", template, url
-        ]
-        let fallbackArgs = ["--no-playlist", "--no-warnings", "--print", template, url]
+        let browser = CookieBrowser.current
+        let cookieArgs = browser == .off ? [] : ["--cookies-from-browser", browser.rawValue]
+        let defaultArgs = cookieArgs + ["--no-playlist", "--no-warnings", "--print", template, url]
 
         func parseAndComplete(_ result: Result<Data, Error>, allowFallback: Bool) {
             switch result {
             case .failure(let err):
                 if allowFallback {
-                    self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
+                    self.runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
                 } else {
                     completion(.failure(err))
                 }
@@ -220,7 +242,7 @@ final class Extractor {
                         completion(.success(info))
                     } catch {
                         if allowFallback {
-                            self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
+                            self.runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
                         } else {
                             completion(.failure(error))
                         }
@@ -228,7 +250,19 @@ final class Extractor {
                 }
             }
         }
-        runYTDLP(args: fastArgs) { parseAndComplete($0, allowFallback: true) }
+
+        if browser == .off {
+            // Try visionos first when unauthenticated: returns HLS directly without deno JS solver.
+            let fastArgs = [
+                "--no-playlist", "--no-warnings", "--ignore-no-formats-error",
+                "--extractor-args", "youtube:player_client=visionos",
+                "--print", template, url
+            ]
+            runYTDLP(args: fastArgs) { parseAndComplete($0, allowFallback: true) }
+        } else {
+            // visionos does not support cookies; use cookie-capable default clients directly.
+            runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
+        }
     }
 
     func fetchCaptions(url: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
@@ -236,6 +270,7 @@ final class Extractor {
             completion(.failure(NSError(domain: "nanoyt", code: 1, userInfo: [NSLocalizedDescriptionKey: "yt-dlp not found"])))
             return
         }
+        let browser = CookieBrowser.current
         DispatchQueue.global(qos: .userInitiated).async {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nanoyt-cc-\(UUID().uuidString)")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -244,7 +279,8 @@ final class Extractor {
             let outPrefix = dir.appendingPathComponent("sub").path
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: bin)
-            proc.arguments = [
+            let cookieArgs = browser == .off ? [] : ["--cookies-from-browser", browser.rawValue]
+            proc.arguments = cookieArgs + [
                 "--no-playlist", "--no-warnings", "--skip-download", "--ignore-no-formats-error",
                 "--write-subs", "--write-auto-subs", "--sub-lang", "en,en-US,en-orig",
                 "--sub-format", "vtt", "-o", outPrefix, url
@@ -330,8 +366,13 @@ final class Extractor {
             if proc.terminationReason == .uncaughtSignal { return } // cancelled
 
             if proc.terminationStatus != 0 || outData.isEmpty {
-                let msg = String(data: errData, encoding: .utf8)?
-                    .split(separator: "\n").last.map(String.init) ?? "yt-dlp failed (code \(proc.terminationStatus))"
+                let rawErr = String(data: errData, encoding: .utf8) ?? ""
+                let msg: String
+                if rawErr.contains("Sign in to confirm") || rawErr.contains("not a bot") {
+                    msg = "YouTube requested sign-in on this IP/VPN.\nRight-click menu bar → Browser Cookies (or disable VPN)."
+                } else {
+                    msg = rawErr.split(separator: "\n").last.map(String.init) ?? "yt-dlp failed (code \(proc.terminationStatus))"
+                }
                 completion(.failure(NSError(domain: "nanoyt", code: Int(proc.terminationStatus), userInfo: [
                     NSLocalizedDescriptionKey: msg
                 ])))
@@ -577,7 +618,7 @@ final class PlayerView: NSView {
     private let captionBox = NSView()
     private let captionLabel = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
 
     var isScrubbing = false
     var onPlayPause: () -> Void = {}
@@ -793,7 +834,8 @@ final class PlayerView: NSView {
         statusLabel.textColor = .white
         statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
         statusLabel.alignment = .center
-        statusLabel.maximumNumberOfLines = 2
+        statusLabel.maximumNumberOfLines = 4
+        statusLabel.lineBreakMode = .byWordWrapping
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(statusLabel)
@@ -803,7 +845,7 @@ final class PlayerView: NSView {
             spinner.centerYAnchor.constraint(equalTo: centerYAnchor),
             statusLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
             statusLabel.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 8),
-            statusLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24)
+            statusLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32)
         ])
     }
 
@@ -1926,8 +1968,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         registerGlobalHotKey { [weak self] in self?.launcher.toggle() }
 
-        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--corner 1..4]
+        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--corner 1..4] [--cookies chrome]
         let args = CommandLine.arguments
+        if let ck = args.firstIndex(of: "--cookies"), ck + 1 < args.count,
+           let browser = CookieBrowser(rawValue: args[ck + 1].lowercased()) {
+            CookieBrowser.current = browser
+        }
         if let idx = args.firstIndex(of: "--play"), idx + 1 < args.count {
             let url = args[idx + 1]
             let q: Quality = args.contains("--1080p") ? .p1080 : .p720
@@ -1966,12 +2012,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(withTitle: "Play / Pause", action: #selector(togglePlay), keyEquivalent: "")
             menu.addItem(withTitle: "Toggle Audio-Only Pill", action: #selector(toggleAudio), keyEquivalent: "")
             menu.addItem(.separator())
+
+            let cookieMenu = NSMenu()
+            let activeBrowser = CookieBrowser.current
+            for b in CookieBrowser.allCases {
+                let item = NSMenuItem(title: b.label, action: #selector(selectCookieBrowser(_:)), keyEquivalent: "")
+                item.representedObject = b.rawValue
+                item.state = (b == activeBrowser) ? .on : .off
+                cookieMenu.addItem(item)
+            }
+            let cookieRoot = NSMenuItem(title: "Browser Cookies (\(activeBrowser.label))", action: nil, keyEquivalent: "")
+            cookieRoot.submenu = cookieMenu
+            menu.addItem(cookieRoot)
+
+            menu.addItem(.separator())
             menu.addItem(withTitle: "Quit NanoYT", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             statusItem.menu = menu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
         } else {
             launcher.toggle()
+        }
+    }
+
+    @objc private func selectCookieBrowser(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let b = CookieBrowser(rawValue: raw) {
+            CookieBrowser.current = b
         }
     }
 

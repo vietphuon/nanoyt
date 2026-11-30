@@ -75,9 +75,9 @@ Press **`⌘⇧Y`** (or click the menu-bar icon) anywhere — including inside a
 
 ### Prebuilt release binary
 
-Download `NanoYT-0.1.0.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
+Download `NanoYT-0.1.1.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
 
-Because `v0.1.0` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
+Because `v0.1.1` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
 
 ```zsh
 xattr -cr /Applications/NanoYT.app
@@ -92,7 +92,7 @@ A Homebrew Cask definition is also included at [`Casks/nanoyt.rb`](Casks/nanoyt.
 ./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --1080p --speed 1.5
 ```
 
-Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--corner <1..4>`. Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
+Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--corner <1..4>`, `--cookies <off|chrome|safari|brave|arc|firefox>`. Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
 
 ---
 
@@ -130,6 +130,7 @@ Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you 
 `nanoyt` is intentionally small and opinionated:
 - **No browser chrome:** No YouTube home feed, recommendations, comments, playlists, or account login. Paste a URL or search, watch, close.
 - **English captions only:** On-demand `CC` targets `en,en-US,en-orig` WebVTT captions.
+- **VPN / shared IPs:** YouTube may ask you to sign in ("confirm you're not a bot") on VPNs or Cloudflare WARP. Right-click the menu-bar icon → **Browser Cookies** (`Chrome`, `Safari`, `Brave`, `Arc`, `Firefox`) to pass `--cookies-from-browser` to `yt-dlp`.
 - **Depends on `yt-dlp`:** When YouTube changes stream signatures, run `brew upgrade yt-dlp`.
 
 ---

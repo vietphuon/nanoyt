@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP="NanoYT.app"
 BIN="$APP/Contents/MacOS/NanoYT"
-VERSION="${NANOYT_VERSION:-0.1.0}"
+VERSION="${NANOYT_VERSION:-0.1.1}"
 SIGN_ID="${SIGN_IDENTITY:--}"
 
 rm -rf "$APP"
