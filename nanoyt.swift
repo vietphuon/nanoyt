@@ -561,7 +561,6 @@ final class PlayerView: NSView {
     var onToggleMute: () -> Void = {}
     var onVolumeChange: (Float) -> Void = { _ in }
     var onToggleAudioOnly: () -> Void = {}
-    var onSnap: (Corner) -> Void = { _ in }
     var onClose: () -> Void = {}
 
     private var duration: Double = 0
@@ -633,24 +632,10 @@ final class PlayerView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let snapIcons: [(String, Corner, String)] = [
-            ("arrow.up.left", .topLeft, "Snap Top-Left (1)"),
-            ("arrow.up.right", .topRight, "Snap Top-Right (2)"),
-            ("arrow.down.left", .bottomLeft, "Snap Bottom-Left (3)"),
-            ("arrow.down.right", .bottomRight, "Snap Bottom-Right (4)")
-        ]
-        let snapStack = NSStackView()
-        snapStack.spacing = 4
-        for (sym, corner, tip) in snapIcons {
-            let b = iconBtn(sym, size: 11, tip: tip, action: #selector(snapTap(_:)))
-            b.tag = corner.rawValue
-            snapStack.addArrangedSubview(b)
-        }
-
         let audioBtn = iconBtn("headphones", size: 13, tip: "Audio-Only Pill (A)", action: #selector(audioTap))
         let closeBtn = iconBtn("xmark", size: 12, tip: "Close", action: #selector(closeTap))
 
-        let topStack = NSStackView(views: [titleLabel, snapStack, audioBtn, closeBtn])
+        let topStack = NSStackView(views: [titleLabel, audioBtn, closeBtn])
         topStack.spacing = 8
         topStack.alignment = .centerY
         topStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
@@ -883,9 +868,6 @@ final class PlayerView: NSView {
     @objc private func volumeChanged(_ sender: NSSlider) { onVolumeChange(Float(sender.doubleValue)) }
     @objc private func audioTap() { onToggleAudioOnly() }
     @objc private func closeTap() { onClose() }
-    @objc private func snapTap(_ sender: NSButton) {
-        if let c = Corner(rawValue: sender.tag) { onSnap(c) }
-    }
     @objc private func scrubChanged(_ sender: NSSlider) {
         guard let ev = NSApp.currentEvent else { return }
         if ev.type == .leftMouseDown { isScrubbing = true }
@@ -1340,7 +1322,6 @@ final class PlayerController {
         videoView.onToggleMute = { [weak self] in self?.toggleMute() }
         videoView.onVolumeChange = { [weak self] v in self?.setVolume(v) }
         videoView.onToggleAudioOnly = { [weak self] in self?.toggleAudioOnly() }
-        videoView.onSnap = { [weak self] c in self?.snap(to: c) }
         videoView.onClose = { [weak self] in self?.stopAndClose() }
 
         pillView.onPlayPause = { [weak self] in self?.togglePlayPause() }
@@ -1870,7 +1851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         registerGlobalHotKey { [weak self] in self?.launcher.toggle() }
 
-        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--seek 30] [--corner 1..4]
+        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--corner 1..4]
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--play"), idx + 1 < args.count {
             let url = args[idx + 1]
@@ -1887,11 +1868,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.playerCtrl.open(url: url, preferredQuality: q, audioOnly: audio, enableCC: cc)
-                if let sk = args.firstIndex(of: "--seek"), sk + 1 < args.count, let sec = Double(args[sk + 1]) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
-                        self?.playerCtrl.seek(to: sec)
-                    }
-                }
             }
         }
     }

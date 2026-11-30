@@ -1,80 +1,86 @@
 # nanoyt
 
-The simplest native macOS floating YouTube player that stays visible over **native macOS Full-Screen Spaces**.
+![nanoyt](assets/hero.png)
 
-One Swift file ([`nanoyt.swift`](nanoyt.swift)). `360 KB` `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
+The simplest native macOS floating YouTube player that actually stays visible over **native macOS Full-Screen Spaces**.
+
+The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~1,900 lines) and compiles via `swiftc` into a `349 KB` binary (`1.8 MB` `.app` bundle with Retina icon). Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
 
 ---
 
 ## Why
 
-If you code in native macOS Full-Screen Spaces (VS Code, Cursor, Antigravity, Ghostty) on an 8–16 GB Mac, watching a YouTube lecture hits two walls:
+If you code inside native macOS Full-Screen Spaces (VS Code, Cursor, Antigravity, Ghostty, etc.) on an 8–16 GB MacBook and want a technical talk playing in the corner, you hit two immediate walls:
 
-1. **Browser RAM tax:** Chrome burns ~`1.5 GB` RSS across 30+ helper processes just to play one video, pushing an 8 GB Mac into swap thrashing.
-2. **Full-Screen Space isolation:** Standard `NSWindow` players (Chrome PiP, Safari, IINA, `mpv --ontop`) disappear when you swipe into a native Full-Screen Space.
+1. **Browser memory tax.** Even a single clean 1080p YouTube tab in Chrome burns `~708 MB` of physical memory (`1.58 GB` RSS across `14` processes) and `~31%` CPU. On an 8 GB Mac alongside an editor and local tooling, that pushes you straight into swap.
+2. **Full-Screen Space isolation.** Standard `NSWindow` players (Chrome PiP, Safari, IINA, `mpv --ontop`) disappear the moment you swipe into a native Full-Screen Space.
 
-`nanoyt` solves both with:
-- A borderless, non-activating `NSPanel` (`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`, `level = .floating`) so both the video player and the `⌘⇧Y` launcher float above native Full-Screen Spaces without stealing focus.
-- Native Apple `AVPlayer` + VideoToolbox hardware H.264 decode, fed by `yt-dlp` HLS streams through a tiny local `127.0.0.1` master `.m3u8` bridge (so 720p/1080p video + original-language AAC audio stay locked in one `AVPlayer` with zero `ffmpeg`).
-
----
-
-## Benchmarks (M1 MacBook Air, 8 GB RAM)
-
-Measured playing a 2-hour YouTube lecture (`kCc8FmEb1nY`):
-
-| Player / Mode | Physical Footprint (`footprint`) | `ps` RSS (Steady / Peak) | Steady CPU | Floats over Full-Screen Spaces? |
-|---|---:|---:|---:|:---:|
-| **Google Chrome** (31 processes) | — | `1,493 MB` | — | No |
-| **`nanoyt` 1080p (`1.5x`)** | **`45 MB`** | `59.5 MB` / `86.2 MB` | `4.7%` | **Yes** |
-| **`nanoyt` 720p (default)** | **`44 MB`** | `97.8 MB` / `97.8 MB` | `3.6%` | **Yes** |
-| **`nanoyt` Audio-only pill** | **`37 MB`** | `78.3 MB` / `85.3 MB` | `0.2%` | **Yes** |
-
-> Note: macOS `ps` RSS includes ~45 MB of shared AppKit/AVFoundation dyld pages. `footprint` (`phys_footprint`) matches Activity Monitor's real memory pressure (~**33× lower** than Chrome).
+`nanoyt` fixes both using two small native macOS primitives:
+- A borderless, non-activating `NSPanel` (`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`, `level = .floating`) paired with a Carbon `RegisterEventHotKey` (`⌘⇧Y`) launcher at `.statusBar` level, so both the player and search bar float cleanly over Full-Screen Spaces without stealing focus.
+- Native Apple `AVPlayer` + VideoToolbox hardware H.264 decode, fed by `yt-dlp` HLS streams through a tiny loopback `127.0.0.1` master `.m3u8` bridge (`HLSBridge`). That keeps 720p/1080p video and original-language AAC audio locked inside one `AVPlayer` with zero `ffmpeg` remuxing.
 
 ---
 
-## Features (v0.1)
+## Benchmarks
 
-- **Menu-bar app + global `⌘⇧Y` launcher** (Carbon `RegisterEventHotKey`, zero Accessibility permission):
-  - Auto-fills a YouTube URL from your clipboard if present.
-  - Or type any query to run `yt-dlp ytsearch5:` and pick from top 5 results (`↑` / `↓` / `Enter` or click).
-- **Borderless floating player (`16:9` aspect-locked)**:
-  - Drag anywhere, resize freely, or snap to any of the 4 screen corners (`↖ ↗ ↙ ↘` hover buttons or `1`–`4` keys).
-- **Minimal hover controls**:
-  - Play/Pause, scrub bar with **YouTube chapter tick marks**, current chapter label + prev/next buttons (`[` / `]`), `±10s`, speed (`1x`, `1.25x`, `1.5x`, `2x`), quality toggle (`720p` default / `1080p`), on-demand **Subtitles (`CC`)**, mute, **volume slider**, and close.
-- **1-click Audio-only pill (`headphones` / `A`)**:
-  - Drops the video decoder and collapses into a `280×48` floating pill over Full-Screen Spaces (`0.2%` CPU).
-- **macOS Now Playing (`MPRemoteCommandCenter`)**:
-  - MacBook hardware Play/Pause key (`F8`), Control Center, and AirPods control `nanoyt` globally with zero permissions.
-- **Optional CLI flags**:
-  ```zsh
-  ./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --1080p --speed 1.5
-  ```
-  Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--seek <sec>`, `--corner <1..4>`.
+Measured on an **M1 MacBook Air (8 GB RAM)** playing the same 2-hour YouTube lecture (*"Let's build GPT"*, `kCc8FmEb1nY`) at `1.5x` playback speed over a 10-second steady-state window using macOS `footprint` and `ps`:
+
+| Player / Mode | Processes | `phys_footprint` (Median / Peak) | `ps` RSS (Median / Peak) | Mean CPU | Floats over Full-Screen Spaces? |
+|---|---:|---:|---:|---:|:---:|
+| **Google Chrome** (clean 1-tab, `1080p`) | `14` | **`708.1 MB`** / `741.8 MB` | `1,578.8 MB` / `1,634.4 MB` | `31.4%` | No |
+| **`nanoyt` 1080p** (`1920×1080`) | `1` | **`47.3 MB`** / `47.7 MB` | `102.5 MB` / `102.9 MB` | `6.4%` | **Yes** |
+| **`nanoyt` 720p** (`1280×720`, default) | `1` | **`48.0 MB`** / `48.3 MB` | `103.2 MB` / `103.5 MB` | `4.9%` | **Yes** |
+| **`nanoyt` Audio-only pill** (`280×48`) | `1` | **`40.0 MB`** / `40.3 MB` | `92.5 MB` / `92.7 MB` | `2.0%` | **Yes** |
+
+That is **`15×` lower physical memory** (`47 MB` vs `708 MB`) and **`4.9×` lower CPU** (`6.4%` vs `31.4%`) at 1080p against a brand-new single-tab Chrome profile.
+
+Notes on measurement:
+- Chrome was launched in a fresh temporary `--user-data-dir` (`--headless=new`) with 1 tab, verified via DevTools Protocol to be actively decoding `1920×1080` (`hd1080`) at `1.5x`. Typical multi-tab Chrome sessions routinely sit at `1.5–4+ GB`.
+- `phys_footprint` matches Activity Monitor's Memory column; `ps` RSS includes ~`50 MB` of shared AppKit/AVFoundation dyld pages. Hardware H.264 decode runs in macOS's system `VTDecoderXPCService`.
 
 ---
 
-## Quick Start
+## Quick start
 
 ### Requirements
 - macOS 13+ (Apple Silicon or Intel)
 - `yt-dlp` (`brew install yt-dlp`)
-- Xcode Command Line Tools (`xcode-select --install`) for building from source
+- Xcode Command Line Tools (`xcode-select --install`) if building from source
 
-### Build & Run
+### Build from source (recommended)
+
+Building locally takes ~5 seconds and avoids macOS Gatekeeper prompts:
+
 ```zsh
 brew install yt-dlp
-git clone https://github.com/<your-username>/nanoyt.git
+git clone https://github.com/vietphuon/nanoyt.git
 cd nanoyt
 ./build.sh
 open -g NanoYT.app
 ```
 
-Press **`⌘⇧Y`** (or click the menu-bar icon) anywhere — including inside a Full-Screen IDE — to paste a link or search YouTube. Right-click the menu-bar icon to quit.
+Press **`⌘⇧Y`** (or click the menu-bar icon) anywhere — including inside a Full-Screen IDE — to paste a YouTube link or search YouTube directly. Right-click the menu-bar icon to quit.
 
-### Homebrew Cask (Template)
-A template cask is included at [`Casks/nanoyt.rb`](Casks/nanoyt.rb) with `depends_on formula: "yt-dlp"` ready to wire up to a GitHub Release `.zip` and Homebrew tap.
+### Prebuilt release binary
+
+Download `NanoYT-0.1.0.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
+
+Because `v0.1.0` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
+
+```zsh
+xattr -cr /Applications/NanoYT.app
+open -g /Applications/NanoYT.app
+```
+
+A Homebrew Cask definition is also included at [`Casks/nanoyt.rb`](Casks/nanoyt.rb) (`depends_on formula: "yt-dlp"`).
+
+### Optional CLI flags
+
+```zsh
+./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --1080p --speed 1.5
+```
+
+Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--corner <1..4>`. Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
 
 ---
 
@@ -82,16 +88,37 @@ A template cask is included at [`Casks/nanoyt.rb`](Casks/nanoyt.rb) with `depend
 
 | Shortcut | Scope | Action |
 |---|---|---|
-| `⌘⇧Y` | Global | Open / hide floating URL & search bar |
-| `F8` / AirPods | Global | Play / Pause (macOS Now Playing) |
+| `⌘⇧Y` | Global | Open / hide floating URL & search launcher |
+| `F8` / AirPods | Global | Play / Pause (via macOS Now Playing) |
 | `Space` | Focused player | Play / Pause |
 | `←` / `→` | Focused player | Seek `-10s` / `+10s` |
 | `[` / `]` | Focused player | Previous / Next YouTube chapter |
-| `C` | Focused player | Toggle Subtitles (`CC`) |
+| `C` | Focused player | Toggle English Subtitles (`CC`) |
 | `↑` / `↓` | Focused player | Volume `+10%` / `-10%` |
 | `1` `2` `3` `4` | Focused player | Snap to Top-Left / Top-Right / Bottom-Left / Bottom-Right |
-| `A` | Focused player | Toggle Video ↔ Audio-only pill |
+| `A` | Focused player | Toggle Video ↔ Audio-only pill (`280×48`) |
 | `M` | Focused player | Mute / Unmute |
+
+---
+
+## How it works (code tour)
+
+Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you can read it in one sitting:
+
+- **`HLSBridge`** — Minimal loopback `NWListener` on an ephemeral `127.0.0.1` port serving a 6-line master `.m3u8` that pairs `yt-dlp`'s H.264 HLS video variant (`720p` or `1080p`) with the original-language AAC HLS audio track (`234-*`). Falls back to progressive MP4 if HLS is unavailable.
+- **`Extractor`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection (avoiding `yt-dlp -J`'s ~6.7 MB 150-language caption dump that otherwise spikes RSS by ~55 MB), handles `ytsearch5:` search, and fetches English WebVTT subtitles on demand when `CC` is enabled.
+- **`FloatingPanel`, `PlayerView`, `AudioPillView`** — Non-activating `16:9` aspect-locked `NSPanel` with hover controls (chapter ticks, `±10s`, speed, `720p`/`1080p`, `CC`, per-app volume slider) and a `280×48` audio-only pill that detaches `AVPlayerLayer` and switches to the audio-only HLS stream.
+- **`LauncherController`** — `.statusBar`-level Spotlight-style bar that auto-fills YouTube URLs from your clipboard, searches YouTube without opening a browser, and restores focus to your previous app on dismiss.
+- **`PlayerController` & `AppDelegate`** — Wires `AVPlayer`, `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` (hardware `F8` and AirPods controls), global Carbon `⌘⇧Y` hotkey, and the menu-bar icon.
+
+---
+
+## Scope & limitations
+
+`nanoyt` is intentionally small and opinionated:
+- **No browser chrome:** No YouTube home feed, recommendations, comments, playlists, or account login. Paste a URL or search, watch, close.
+- **English captions only:** On-demand `CC` targets `en,en-US,en-orig` WebVTT captions.
+- **Depends on `yt-dlp`:** When YouTube changes stream signatures, run `brew upgrade yt-dlp`.
 
 ---
 
