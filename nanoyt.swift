@@ -252,7 +252,8 @@ final class Extractor {
     }
 
     func search(query: String, completion: @escaping (Result<[SearchResult], Error>) -> Void) {
-        runYTDLP(args: ["ytsearch5:\(query)", "--flat-playlist", "-J", "--no-warnings"]) { result in
+        // Fetch 10 candidates so we still return 5 playable videos after filtering out channels/playlists.
+        runYTDLP(args: ["ytsearch10:\(query)", "--flat-playlist", "-J", "--no-warnings"]) { result in
             switch result {
             case .failure(let err):
                 completion(.failure(err))
@@ -485,12 +486,18 @@ final class Extractor {
               let entries = root["entries"] as? [[String: Any]] else {
             return []
         }
-        return entries.prefix(5).compactMap { e in
-            guard let id = e["id"] as? String, let title = e["title"] as? String else { return nil }
+        // Keep only playable video entries (skip YoutubeTab channels/playlists whose UC.../PL... IDs fail).
+        let videos: [SearchResult] = entries.compactMap { e in
+            guard let id = e["id"] as? String,
+                  let title = e["title"] as? String,
+                  id.count == 11 else { return nil }
+            if let ieKey = e["ie_key"] as? String, ieKey != "Youtube" { return nil }
+            if (e["_type"] as? String) == "playlist" { return nil }
             let channel = (e["channel"] as? String) ?? (e["uploader"] as? String) ?? "YouTube"
             let dur = (e["duration"] as? Double) ?? (e["duration"] as? Int).map(Double.init)
             return SearchResult(id: id, title: title, channel: channel, duration: dur)
         }
+        return Array(videos.prefix(5))
     }
 }
 
@@ -634,8 +641,13 @@ final class PlayerView: NSView {
 
         let audioBtn = iconBtn("headphones", size: 13, tip: "Audio-Only Pill (A)", action: #selector(audioTap))
         let closeBtn = iconBtn("xmark", size: 12, tip: "Close", action: #selector(closeTap))
+        audioBtn.setContentHuggingPriority(.required, for: .horizontal)
+        closeBtn.setContentHuggingPriority(.required, for: .horizontal)
 
-        let topStack = NSStackView(views: [titleLabel, audioBtn, closeBtn])
+        let topSpacer = NSView()
+        topSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let topStack = NSStackView(views: [titleLabel, topSpacer, audioBtn, closeBtn])
         topStack.spacing = 8
         topStack.alignment = .centerY
         topStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
@@ -840,8 +852,8 @@ final class PlayerView: NSView {
         titleLabel.stringValue = title
         if let chapterText { chapterLabel.stringValue = chapterText }
         self.duration = duration
-        if !isScrubbing && duration > 0 {
-            scrubber.doubleValue = min(1, max(0, elapsed / duration))
+        if !isScrubbing {
+            scrubber.doubleValue = duration > 0 ? min(1, max(0, elapsed / duration)) : 0
         }
         timeLabel.stringValue = "\(formatTime(elapsed)) / \(formatTime(duration))"
         playBtn.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: "Play/Pause")
@@ -1424,10 +1436,13 @@ final class PlayerController {
         videoView.setCaption(nil)
         videoView.setChapters([], duration: 0)
 
+        track = nil
+        isPlayingDesired = false
         panel.orderFrontRegardless()
         videoView.setLoading(true, message: "Loading stream...")
         player.pause()
         player.replaceCurrentItem(with: nil)
+        refreshUI()
 
         extractor.extract(url: url) { [weak self] result in
             DispatchQueue.main.async {
