@@ -38,6 +38,18 @@ Notes on measurement:
 - Chrome was launched in a fresh temporary `--user-data-dir` (`--headless=new`) with 1 tab, verified via DevTools Protocol to be actively decoding `1920×1080` (`hd1080`) at `1.5x`. Typical multi-tab Chrome sessions routinely sit at `1.5–4+ GB`.
 - `phys_footprint` matches Activity Monitor's Memory column; `ps` RSS includes ~`50 MB` of shared AppKit/AVFoundation dyld pages. Hardware H.264 decode runs in macOS's system `VTDecoderXPCService`.
 
+### Test machine
+
+| Spec | Value |
+|---|---|
+| Machine | MacBook Air (M1, 2020 · `MacBookAir10,1`) |
+| Chip | Apple M1 (8-core CPU: 4P + 4E, 7-core GPU) |
+| Memory | 8 GB unified |
+| Display | 2560 × 1600 Retina (built-in) |
+| macOS | 27.0.1 (`26A434`) |
+| Toolchain | Swift 6.4.2 · `yt-dlp` 2026.11.23 |
+| Baseline browser | Google Chrome 158.0.8127.88 |
+
 ---
 
 ## Quick start
