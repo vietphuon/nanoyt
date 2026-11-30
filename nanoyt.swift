@@ -50,6 +50,7 @@ struct TrackInfo {
     let title: String
     let channel: String
     let duration: Double
+    let hlsLow: VideoStream?
     let hls720: VideoStream?
     let hls1080: VideoStream?
     let hlsAudioURL: String?
@@ -131,16 +132,20 @@ final class HLSBridge {
         listener = l
     }
 
-    func register(video: VideoStream, audioURL: String) -> URL? {
-        guard port != 0 else { return nil }
-        let bw = max(500_000, Int(video.tbr * 1000))
-        let m3u8 = """
-        #EXTM3U
-        #EXT-X-VERSION:4
-        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Original",DEFAULT=YES,AUTOSELECT=YES,URI="\(audioURL)"
-        #EXT-X-STREAM-INF:BANDWIDTH=\(bw),RESOLUTION=\(video.width)x\(video.height),CODECS="\(video.vcodec),mp4a.40.2",AUDIO="a"
-        \(video.url)
-        """
+    func register(variants: [VideoStream], audioURL: String) -> URL? {
+        guard port != 0, !variants.isEmpty else { return nil }
+        var lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:4",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"\(audioURL)\""
+        ]
+        var seenURLs = Set<String>()
+        for v in variants where seenURLs.insert(v.url).inserted {
+            let bw = max(250_000, Int(v.tbr * 1000))
+            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bw),RESOLUTION=\(v.width)x\(v.height),CODECS=\"\(v.vcodec),mp4a.40.2\",AUDIO=\"a\"")
+            lines.append(v.url)
+        }
+        let m3u8 = lines.joined(separator: "\n") + "\n"
         lock.lock()
         counter += 1
         let path = "/stream-\(counter).m3u8"
@@ -191,22 +196,39 @@ final class Extractor {
 
     func extract(url: String, completion: @escaping (Result<TrackInfo, Error>) -> Void) {
         // Project only the fields we need so yt-dlp skips megabytes of automatic_captions.
+        // Try visionos client first to get HLS streams directly without deno JS challenge overhead.
         let template = "%(.{title,channel,uploader,duration,url,http_headers,formats,chapters})#j"
-        runYTDLP(args: ["--no-playlist", "--no-warnings", "--print", template, url]) { result in
+        let fastArgs = [
+            "--no-playlist", "--no-warnings", "--ignore-no-formats-error",
+            "--extractor-args", "youtube:player_client=visionos",
+            "--print", template, url
+        ]
+        let fallbackArgs = ["--no-playlist", "--no-warnings", "--print", template, url]
+
+        func parseAndComplete(_ result: Result<Data, Error>, allowFallback: Bool) {
             switch result {
             case .failure(let err):
-                completion(.failure(err))
+                if allowFallback {
+                    self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
+                } else {
+                    completion(.failure(err))
+                }
             case .success(let data):
                 autoreleasepool {
                     do {
                         let info = try Self.parseTrack(data, sourceURL: url)
                         completion(.success(info))
                     } catch {
-                        completion(.failure(error))
+                        if allowFallback {
+                            self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
+                        } else {
+                            completion(.failure(error))
+                        }
                     }
                 }
             }
         }
+        runYTDLP(args: fastArgs) { parseAndComplete($0, allowFallback: true) }
     }
 
     func fetchCaptions(url: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
@@ -373,6 +395,7 @@ final class Extractor {
             return candidates.sorted { ($0.height, $0.tbr) > ($1.height, $1.tbr) }.first
         }
 
+        let hlsLow = bestHLSVideo(maxHeight: 480)
         let hls720 = bestHLSVideo(maxHeight: 720)
         let hls1080 = bestHLSVideo(maxHeight: 1080)
 
@@ -408,7 +431,7 @@ final class Extractor {
         return TrackInfo(
             sourceURL: sourceURL,
             title: title, channel: channel, duration: duration,
-            hls720: hls720, hls1080: hls1080,
+            hlsLow: hlsLow, hls720: hls720, hls1080: hls1080,
             hlsAudioURL: hlsAudioURL, directAudioURL: directAudioURL,
             fallbackMP4URL: fallbackMP4, headers: headers,
             chapters: chapters
@@ -1268,6 +1291,9 @@ final class PlayerController {
     private var timeObserver: Any?
     private var statusObs: NSKeyValueObservation?
     private var usingFallback = false
+    private var isExtracting = false
+    private var hasLoadedVideoStream = false
+    private var timeControlObs: NSKeyValueObservation?
     private let debugEnabled = ProcessInfo.processInfo.environment["NANOYT_DEBUG"] == "1"
 
     private var track: TrackInfo?
@@ -1309,6 +1335,21 @@ final class PlayerController {
 
         videoView.playerLayer.player = player
         player.automaticallyWaitsToMinimizeStalling = true
+        timeControlObs = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isExtracting else { return }
+                switch p.timeControlStatus {
+                case .waitingToPlayAtSpecifiedRate:
+                    if self.track != nil { self.videoView.setLoading(true, message: "Buffering...") }
+                case .playing:
+                    self.videoView.setLoading(false)
+                case .paused:
+                    if p.currentItem?.status != .failed { self.videoView.setLoading(false) }
+                @unknown default:
+                    break
+                }
+            }
+        }
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
@@ -1437,6 +1478,8 @@ final class PlayerController {
         videoView.setChapters([], duration: 0)
 
         track = nil
+        isExtracting = true
+        hasLoadedVideoStream = false
         isPlayingDesired = false
         panel.orderFrontRegardless()
         videoView.setLoading(true, message: "Loading stream...")
@@ -1447,6 +1490,7 @@ final class PlayerController {
         extractor.extract(url: url) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.isExtracting = false
                 switch result {
                 case .failure(let err):
                     self.videoView.setLoading(false, message: err.localizedDescription)
@@ -1456,7 +1500,7 @@ final class PlayerController {
                         self.quality = .p720
                     }
                     self.videoView.setChapters(info.chapters, duration: info.duration)
-                    self.videoView.setLoading(false)
+                    self.videoView.setLoading(true, message: "Buffering...")
                     self.loadCurrentStream(seekTo: 0, autoPlay: true)
                     if self.captionsEnabled { self.ensureCaptionsLoaded() }
                 }
@@ -1474,7 +1518,9 @@ final class PlayerController {
         let chosenVideo = (quality == .p1080 ? (track.hls1080 ?? track.hls720) : (track.hls720 ?? track.hls1080))
         if let v = chosenVideo {
             if v.isMuxed { return URL(string: v.url) }
-            if let audio = track.hlsAudioURL, let local = hlsBridge.register(video: v, audioURL: audio) {
+            // Put selected quality first plus a lower-bitrate ABR fallback so throttled CDNs still start fast.
+            let variants = [v, track.hlsLow].compactMap { $0 }
+            if let audio = track.hlsAudioURL, let local = hlsBridge.register(variants: variants, audioURL: audio) {
                 return local
             }
         }
@@ -1501,12 +1547,13 @@ final class PlayerController {
             videoView.setLoading(false, message: "No playable stream URL")
             return
         }
+        hasLoadedVideoStream = (mode == .video)
         debugLog("load mode=\(mode) quality=\(quality.rawValue) fallback=\(usingFallback) url=\(url.absoluteString.prefix(80))")
         let opts: [String: Any] = track.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": track.headers]
         let asset = AVURLAsset(url: url, options: opts)
         let item = AVPlayerItem(asset: asset)
-        // Keep forward buffer lean to hold RSS low on 8 GB Macs.
-        item.preferredForwardBufferDuration = (mode == .audioPill) ? 5 : 10
+        // Keep forward buffer lean so startup is snappy and RSS stays low on 8 GB Macs.
+        item.preferredForwardBufferDuration = (mode == .audioPill) ? 2.0 : 2.5
 
         statusObs?.invalidate()
         statusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
@@ -1713,8 +1760,21 @@ final class PlayerController {
     func toggleAudioOnly() {
         let pos = player.currentTime().seconds
         let wasPlaying = player.rate > 0
-        setMode(mode == .video ? .audioPill : .video)
-        if track != nil {
+        let target: PlaybackMode = (mode == .video) ? .audioPill : .video
+        setMode(target)
+        guard track != nil else { return }
+        if hasLoadedVideoStream {
+            // Keep the active AVPlayerItem running with zero audio gap; just gate video decode.
+            let enableVideo = (target == .video)
+            if let tracks = player.currentItem?.tracks {
+                for t in tracks where t.assetTrack?.mediaType == .video {
+                    t.isEnabled = enableVideo
+                }
+            }
+            refreshUI()
+        } else if target == .video {
+            // Launched directly in --audio mode: load video stream now.
+            videoView.setLoading(true, message: "Buffering...")
             loadCurrentStream(seekTo: pos.isFinite ? pos : 0, autoPlay: wasPlaying)
         }
     }
