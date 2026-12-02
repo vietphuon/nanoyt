@@ -4,7 +4,7 @@
 
 The simplest native macOS floating YouTube player that actually stays visible over **native macOS Full-Screen Spaces**.
 
-The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~1,900 lines) and compiles via `swiftc` into a `349 KB` binary (`1.8 MB` `.app` bundle with Retina icon). Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
+The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~3,600 lines) and compiles via `swiftc` into a `614 KB` binary (`2.0 MB` `.app` bundle with Retina icon). Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
 
 ---
 
@@ -17,7 +17,7 @@ If you code inside native macOS Full-Screen Spaces (VS Code, Cursor, Antigravity
 
 `nanoyt` fixes both using two small native macOS primitives:
 - A borderless, non-activating `NSPanel` (`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`, `level = .floating`) paired with a Carbon `RegisterEventHotKey` (`⌘⇧Y`) launcher at `.statusBar` level, so both the player and search bar float cleanly over Full-Screen Spaces without stealing focus.
-- Native Apple `AVPlayer` + VideoToolbox hardware H.264 decode, fed by `yt-dlp` HLS streams through a tiny loopback `127.0.0.1` master `.m3u8` bridge (`HLSBridge`). That keeps 720p/1080p video and original-language AAC audio locked inside one `AVPlayer` with zero `ffmpeg` remuxing.
+- Native Apple `AVPlayer` + VideoToolbox hardware H.264 decode, fed by `yt-dlp` HLS streams through a tiny loopback `127.0.0.1` master `.m3u8` bridge (`HLSBridge`). That keeps up to 1080p video and original-language AAC audio locked inside one `AVPlayer` with zero `ffmpeg` remuxing.
 
 ---
 
@@ -89,10 +89,10 @@ A Homebrew Cask definition is also included at [`Casks/nanoyt.rb`](Casks/nanoyt.
 ### Optional CLI flags
 
 ```zsh
-./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --1080p --speed 1.5
+./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --speed 2
 ```
 
-Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--speed <1|1.25|1.5|2>`, `--corner <1..4>`, `--cookies <off|chrome|safari|brave|arc|firefox>`. Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
+Supported flags: `--play <url>`, `--audio`, `--cc`, `--mute`, `--speed <1|2>`, `--corner <1..4>`, `--cookies <off|chrome|safari|brave|arc|firefox>` (`--1080p` is accepted as a no-op since 1080p is always the target). Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
 
 ---
 
@@ -100,11 +100,15 @@ Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--spee
 
 | Shortcut | Scope | Action |
 |---|---|---|
-| `⌘⇧Y` | Global | Open / hide floating URL & search launcher |
+| `⌘⇧Y` | Global | Open / hide floating Navigator HUD (`Channel` · `Pinned` · `Rewatched` · `Continue`) |
+| `⌘1`–`⌘4` | Navigator HUD | Switch between `Channel`, `Pinned`, `Rewatched`, and `Continue` tabs |
+| `⌘Enter` | Navigator HUD | Jump to the selected video's channel |
 | `F8` / AirPods | Global | Play / Pause (via macOS Now Playing) |
 | `Space` | Focused player | Play / Pause |
 | `←` / `→` | Focused player | Seek `-10s` / `+10s` |
 | `[` / `]` | Focused player | Previous / Next YouTube chapter |
+| `G` | Focused player | Browse the current video's channel in the Navigator HUD |
+| `S` | Focused player | Toggle playback speed (`1x` / `2x`) |
 | `C` | Focused player | Toggle English Subtitles (`CC`) |
 | `↑` / `↓` | Focused player | Volume `+10%` / `-10%` |
 | `1` `2` `3` `4` | Focused player | Snap to Top-Left / Top-Right / Bottom-Left / Bottom-Right |
@@ -117,11 +121,12 @@ Supported flags: `--play <url>`, `--1080p`, `--audio`, `--cc`, `--mute`, `--spee
 
 Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you can read it in one sitting:
 
-- **`HLSBridge`** — Minimal loopback `NWListener` on an ephemeral `127.0.0.1` port serving a 6-line master `.m3u8` that pairs `yt-dlp`'s H.264 HLS video variant (`720p` or `1080p`) with the original-language AAC HLS audio track (`234-*`). Falls back to progressive MP4 if HLS is unavailable.
-- **`Extractor`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection (avoiding `yt-dlp -J`'s ~6.7 MB 150-language caption dump that otherwise spikes RSS by ~55 MB), handles `ytsearch5:` search, and fetches English WebVTT subtitles on demand when `CC` is enabled.
-- **`FloatingPanel`, `PlayerView`, `AudioPillView`** — Non-activating `16:9` aspect-locked `NSPanel` with hover controls (chapter ticks, `±10s`, speed, `720p`/`1080p`, `CC`, per-app volume slider) and a `280×48` audio-only pill that detaches `AVPlayerLayer` and switches to the audio-only HLS stream.
-- **`LauncherController`** — `.statusBar`-level Spotlight-style bar that auto-fills YouTube URLs from your clipboard, searches YouTube without opening a browser, and restores focus to your previous app on dismiss.
-- **`PlayerController` & `AppDelegate`** — Wires `AVPlayer`, `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` (hardware `F8` and AirPods controls), global Carbon `⌘⇧Y` hotkey, and the menu-bar icon.
+- **`WatchLedger` & `ThumbLoader`** — Local-first JSON watch ledger (`~/Library/Application Support/NanoYT/ledger.json`, `pinned.json`, and append-only `events.jsonl`) tracking resume positions, speed-invariant replay ratios, micro-rewinds, spaced returns (`>= 7d` apart), and optional one-click Google Takeout (`watch-history.json`) imports. `ThumbLoader` fetches YouTube's built-in 50% midpoint frame (`mq2.jpg`, ~6 KB, HackerTube-style anti-clickbait) into a bounded cache that clears whenever the HUD closes.
+- **`HLSBridge`** — Minimal loopback `NWListener` on an ephemeral `127.0.0.1` port serving a 6-line master `.m3u8` that pairs `yt-dlp`'s best H.264 HLS video variant up to `1080p` (with a silent `480p` ABR fallback) with the original-language AAC HLS audio track (`234-*`). Falls back to progressive MP4 if HLS is unavailable.
+- **`Extractor`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection, fetches scrollable channel `/videos` lists (`--flat-playlist`) and search results, polls pinned channels in parallel via YouTube RSS (~0.35s, with Shorts detection), and fetches English WebVTT subtitles on demand when `CC` is enabled.
+- **`FloatingPanel`, `PlayerView`, `AudioPillView`** — Non-activating `16:9` aspect-locked `NSPanel` with hover controls (browse-channel button, chapter ticks, `±10s`, `CC`, `1x`/`2x` speed, hover-reveal vertical volume slider) and a `280×48` audio-only pill that detaches `AVPlayerLayer` and switches to the audio-only HLS stream.
+- **`LauncherController`** — `.statusBar`-level scrollable 4-tab Navigator HUD (`Channel`, `Pinned`, `Rewatched`, `Continue`) with `Longs 20m+` and `No Shorts` filters, `@handle` browsing, auto-resume, and focus restoration on dismiss.
+- **`PlayerController` & `AppDelegate`** — Wires `AVPlayer`, `WatchLedger`, `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` (hardware `F8` and AirPods controls), global Carbon `⌘⇧Y` hotkey, and the menu-bar icon.
 
 ---
 

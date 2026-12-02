@@ -7,13 +7,9 @@ import AVFoundation
 import Carbon
 import MediaPlayer
 import Network
+import UniformTypeIdentifiers
 
 // MARK: - Models & Helpers
-
-enum Quality: String {
-    case p720 = "720p"
-    case p1080 = "1080p"
-}
 
 enum PlaybackMode {
     case video
@@ -73,31 +69,124 @@ struct CaptionCue {
 
 struct TrackInfo {
     let sourceURL: String
+    let videoId: String
     let title: String
     let channel: String
+    let channelId: String?
+    let channelURL: String?
     let duration: Double
     let hlsLow: VideoStream?
-    let hls720: VideoStream?
-    let hls1080: VideoStream?
+    let hlsVideo: VideoStream?
     let hlsAudioURL: String?
     let directAudioURL: String?
     let fallbackMP4URL: String?
     let headers: [String: String]
     let chapters: [Chapter]
-
-    var hasDistinct1080: Bool {
-        guard let v1080 = hls1080, v1080.height > 720 else { return false }
-        return v1080.url != hls720?.url
-    }
 }
 
-struct SearchResult {
+struct PinnedChannel: Codable, Equatable {
+    let id: String       // UC... channel ID (used for instant YouTube RSS)
+    let name: String
+    let url: String
+}
+
+struct NavItem {
     let id: String
     let title: String
     let channel: String
+    let channelId: String?
+    let channelURL: String?
     let duration: Double?
+    let publishedAt: TimeInterval?
+    let viewCount: Int?
+    let isShort: Bool
+    let progress: Double?           // 0..1 saved progress
+    let resumeSeconds: Double?
+    let spacedReturns: Int
+    let replayRatio: Double
+    let rewindCount: Int
+    let totalWatchedSeconds: Double
 
     var url: String { "https://www.youtube.com/watch?v=\(id)" }
+}
+
+struct ChannelListing {
+    let channelId: String?
+    let channelName: String
+    let channelURL: String
+    let items: [NavItem]
+}
+
+struct WatchRecord: Codable {
+    let id: String
+    var title: String
+    var channel: String
+    var channelId: String?
+    var channelURL: String?
+    var duration: Double
+    var sessions: Int
+    var visitTimestamps: [TimeInterval]
+    var spacedReturns: Int
+    var totalWatchedSeconds: Double
+    var lastPosition: Double
+    var maxPosition: Double
+    var rewindCount: Int
+    var speedWeightedSum: Double
+    var speedSampleSeconds: Double
+    var lastWatchedAt: TimeInterval
+    var firstWatchedAt: TimeInterval
+
+    var progress: Double {
+        guard duration > 1 else { return 0 }
+        return min(1.0, max(0.0, lastPosition / duration))
+    }
+
+    var replayRatio: Double {
+        guard duration >= 60 else { return 0 }
+        return totalWatchedSeconds / duration
+    }
+
+    var avgSpeed: Double {
+        speedSampleSeconds > 1 ? (speedWeightedSum / speedSampleSeconds) : 0
+    }
+
+    var rewatchScore: Double {
+        let spaced = Double(max(0, spacedReturns - 1)) * 3.0
+        let replay = max(0, replayRatio - 1.0) * 4.0
+        let rewind = min(3.0, Double(rewindCount) * 0.25)
+        let slowBonus = (avgSpeed > 0 && avgSpeed < 1.35 && totalWatchedSeconds >= 180) ? 0.5 : 0.0
+        let multiSession = Double(max(0, sessions - 1)) * 0.15
+        return spaced + replay + rewind + slowBonus + multiSession
+    }
+
+    mutating func recomputeSpacedReturns() {
+        let sorted = visitTimestamps.sorted()
+        guard let first = sorted.first else { spacedReturns = max(1, sessions); return }
+        var count = 1
+        var prev = first
+        let gap: TimeInterval = 7 * 86400
+        for t in sorted.dropFirst() {
+            if (t - prev) >= gap { count += 1 }
+            prev = t
+        }
+        spacedReturns = count
+    }
+}
+
+struct RawWatchEvent: Codable {
+    let videoId: String
+    let title: String
+    let channel: String
+    let channelId: String?
+    let duration: Double
+    let startedAt: TimeInterval
+    let endedAt: TimeInterval
+    let watchedSeconds: Double
+    let endPosition: Double
+    let maxPosition: Double
+    let rewindCount: Int
+    let avgSpeed: Double
+    let source: String
 }
 
 func formatTime(_ seconds: Double) -> String {
@@ -109,11 +198,499 @@ func formatTime(_ seconds: Double) -> String {
     return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
 }
 
+func formatSpeed(_ speed: Float) -> String {
+    speed.rounded() == speed ? "\(Int(speed))x" : String(format: "%.2gx", speed)
+}
+
+func formatViews(_ count: Int) -> String {
+    if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
+    if count >= 1_000 { return "\(count / 1_000)K" }
+    return "\(count)"
+}
+
+func formatRelativeDate(_ ts: TimeInterval) -> String {
+    let diff = max(0, Date().timeIntervalSince1970 - ts)
+    if diff < 3600 { return "\(max(1, Int(diff / 60)))m ago" }
+    if diff < 86400 { return "\(Int(diff / 3600))h ago" }
+    if diff < 14 * 86400 { return "\(Int(diff / 86400))d ago" }
+    if diff < 60 * 86400 { return "\(Int(diff / (7 * 86400)))w ago" }
+    let df = DateFormatter()
+    df.dateFormat = "MMM d"
+    return df.string(from: Date(timeIntervalSince1970: ts))
+}
+
+func extractYouTubeVideoID(from raw: String) -> String? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let u = URL(string: s), let host = u.host?.lowercased() else { return nil }
+    if host == "youtu.be" {
+        let id = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return id.count == 11 ? id : nil
+    }
+    if let comps = URLComponents(url: u, resolvingAgainstBaseURL: false),
+       let v = comps.queryItems?.first(where: { $0.name == "v" })?.value,
+       v.count == 11 {
+        return v
+    }
+    let parts = u.path.split(separator: "/").map(String.init)
+    if parts.count >= 2, ["shorts", "live", "embed", "v"].contains(parts[0]), parts[1].count == 11 {
+        return parts[1]
+    }
+    return nil
+}
+
+func parseChannelInput(_ raw: String) -> String? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    if s.hasPrefix("@") && !s.contains(" ") && s.count >= 2 {
+        return "https://www.youtube.com/\(s)/videos"
+    }
+    guard let u = URL(string: s), let host = u.host?.lowercased(),
+          ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) else {
+        return nil
+    }
+    let path = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard !path.isEmpty else { return nil }
+    let first = path.split(separator: "/").first.map(String.init) ?? ""
+    if first.hasPrefix("@") || first == "channel" || first == "c" || first == "user" {
+        let parts = path.split(separator: "/").map(String.init)
+        let base: String
+        if first.hasPrefix("@") {
+            base = "https://www.youtube.com/\(parts[0])"
+        } else if parts.count >= 2 {
+            base = "https://www.youtube.com/\(parts[0])/\(parts[1])"
+        } else {
+            return nil
+        }
+        return "\(base)/videos"
+    }
+    return nil
+}
+
 func isYouTubeURL(_ raw: String) -> Bool {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let u = URL(string: s), let host = u.host?.lowercased() else { return false }
     let validHosts = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"]
     return validHosts.contains(host)
+}
+
+// MARK: - Karpathy-Style Anti-Clickbait Mid-Frame Thumbnail Loader (mq2.jpg)
+
+final class ThumbLoader {
+    static let shared = ThumbLoader()
+    private let cache = NSCache<NSString, NSImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: URLSessionDataTask] = [:]
+    private let session: URLSession
+
+    private init() {
+        cache.countLimit = 48
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6
+        cfg.httpMaximumConnectionsPerHost = 6
+        session = URLSession(configuration: cfg)
+    }
+
+    func cached(videoId: String) -> NSImage? {
+        cache.object(forKey: videoId as NSString)
+    }
+
+    func load(videoId: String, completion: @escaping (NSImage?) -> Void) {
+        if let hit = cache.object(forKey: videoId as NSString) {
+            completion(hit)
+            return
+        }
+        // Use YouTube's auto-extracted 50% midpoint frame (mq2.jpg, ~6 KB) instead of creator clickbait thumbnails.
+        fetch(urlString: "https://i.ytimg.com/vi/\(videoId)/mq2.jpg", key: videoId) { [weak self] img in
+            if let img {
+                completion(img)
+            } else {
+                // Rare fallback for brand-new livestreams without mq2.jpg yet.
+                self?.fetch(urlString: "https://i.ytimg.com/vi/\(videoId)/mqdefault.jpg", key: videoId, completion: completion)
+            }
+        }
+    }
+
+    private func fetch(urlString: String, key: String, completion: @escaping (NSImage?) -> Void) {
+        guard let url = URL(string: urlString) else { DispatchQueue.main.async { completion(nil) }; return }
+        let task = session.dataTask(with: url) { [weak self] data, resp, _ in
+            self?.lock.lock()
+            self?.inFlight.removeValue(forKey: key)
+            self?.lock.unlock()
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200, let data, let img = NSImage(data: data), img.size.width > 120 {
+                self?.cache.setObject(img, forKey: key as NSString)
+                DispatchQueue.main.async { completion(img) }
+            } else {
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+        lock.lock()
+        inFlight[key]?.cancel()
+        inFlight[key] = task
+        lock.unlock()
+        task.resume()
+    }
+
+    func clear() {
+        lock.lock()
+        for (_, t) in inFlight { t.cancel() }
+        inFlight.removeAll()
+        lock.unlock()
+        cache.removeAllObjects()
+    }
+}
+
+// MARK: - Local Watch Ledger, Pinned Channels & Google Takeout Importer
+
+final class WatchLedger {
+    static let shared = WatchLedger()
+
+    private let baseDir: URL
+    private let ledgerURL: URL
+    private let pinnedURL: URL
+    private let eventsURL: URL
+    private let lock = NSLock()
+
+    private var records: [String: WatchRecord] = [:]
+    private(set) var pinnedChannels: [PinnedChannel] = []
+
+    // Active playback session state (main thread)
+    private var activeId: String?
+    private var activeStartedAt: TimeInterval = 0
+    private var activeWatchedSeconds: Double = 0
+    private var activeRewinds: Int = 0
+    private var activeSpeedWeighted: Double = 0
+    private var activeSpeedSeconds: Double = 0
+    private var activeMaxPos: Double = 0
+    private var activeLastPos: Double = 0
+    private var dirtyTicks: Int = 0
+
+    init(directory: URL? = nil) {
+        if let dir = directory {
+            baseDir = dir
+        } else if let env = ProcessInfo.processInfo.environment["NANOYT_DATA_DIR"], !env.isEmpty {
+            baseDir = URL(fileURLWithPath: env)
+        } else {
+            let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            baseDir = appSup.appendingPathComponent("NanoYT", isDirectory: true)
+        }
+        ledgerURL = baseDir.appendingPathComponent("ledger.json")
+        pinnedURL = baseDir.appendingPathComponent("pinned.json")
+        eventsURL = baseDir.appendingPathComponent("events.jsonl")
+        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        loadAll()
+    }
+
+    private func loadAll() {
+        if let data = try? Data(contentsOf: ledgerURL),
+           let decoded = try? JSONDecoder().decode([String: WatchRecord].self, from: data) {
+            records = decoded
+        }
+        if let data = try? Data(contentsOf: pinnedURL),
+           let decoded = try? JSONDecoder().decode([PinnedChannel].self, from: data) {
+            pinnedChannels = decoded
+        }
+    }
+
+    private func saveLedger() {
+        lock.lock()
+        let snap = records
+        lock.unlock()
+        if let data = try? JSONEncoder().encode(snap) {
+            try? data.write(to: ledgerURL, options: .atomic)
+        }
+    }
+
+    private func savePinned() {
+        if let data = try? JSONEncoder().encode(pinnedChannels) {
+            try? data.write(to: pinnedURL, options: .atomic)
+        }
+    }
+
+    private func appendRawEvent(_ event: RawWatchEvent) {
+        guard let data = try? JSONEncoder().encode(event) else { return }
+        var line = data
+        line.append(0x0A)
+        if FileManager.default.fileExists(atPath: eventsURL.path),
+           let fh = try? FileHandle(forWritingTo: eventsURL) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: line)
+        } else {
+            try? line.write(to: eventsURL, options: .atomic)
+        }
+    }
+
+    func record(for id: String) -> WatchRecord? {
+        lock.lock(); defer { lock.unlock() }
+        return records[id]
+    }
+
+    func savedResumePosition(for id: String) -> Double? {
+        guard let rec = record(for: id), rec.duration > 30 else { return nil }
+        let pos = rec.lastPosition
+        if pos >= 10 && pos < (rec.duration - 15) { return pos }
+        return nil
+    }
+
+    func isPinned(channelId: String) -> Bool {
+        pinnedChannels.contains { $0.id == channelId }
+    }
+
+    func togglePin(_ ch: PinnedChannel) -> Bool {
+        if let idx = pinnedChannels.firstIndex(where: { $0.id == ch.id }) {
+            pinnedChannels.remove(at: idx)
+            savePinned()
+            return false
+        } else {
+            pinnedChannels.append(ch)
+            savePinned()
+            return true
+        }
+    }
+
+    func unpin(channelId: String) {
+        pinnedChannels.removeAll { $0.id == channelId }
+        savePinned()
+    }
+
+    func beginSession(track: TrackInfo, startPosition: Double) {
+        flushSession(endSession: true)
+        guard track.videoId.count == 11 else { return }
+        let now = Date().timeIntervalSince1970
+        activeId = track.videoId
+        activeStartedAt = now
+        activeWatchedSeconds = 0
+        activeRewinds = 0
+        activeSpeedWeighted = 0
+        activeSpeedSeconds = 0
+        activeLastPos = startPosition
+        activeMaxPos = startPosition
+        dirtyTicks = 0
+
+        lock.lock()
+        var rec = records[track.videoId] ?? WatchRecord(
+            id: track.videoId, title: track.title, channel: track.channel,
+            channelId: track.channelId, channelURL: track.channelURL,
+            duration: track.duration, sessions: 0, visitTimestamps: [],
+            spacedReturns: 0, totalWatchedSeconds: 0, lastPosition: startPosition,
+            maxPosition: startPosition, rewindCount: 0, speedWeightedSum: 0,
+            speedSampleSeconds: 0, lastWatchedAt: now, firstWatchedAt: now
+        )
+        rec.title = track.title
+        rec.channel = track.channel
+        if let cid = track.channelId { rec.channelId = cid }
+        if let curl = track.channelURL { rec.channelURL = curl }
+        if track.duration > 0 { rec.duration = track.duration }
+        // Count a new session if last visit was > 30 minutes ago or first visit.
+        if rec.visitTimestamps.isEmpty || (now - (rec.visitTimestamps.max() ?? 0)) >= 1800 {
+            rec.sessions += 1
+            rec.visitTimestamps.append(now)
+            rec.recomputeSpacedReturns()
+        }
+        rec.lastWatchedAt = now
+        records[track.videoId] = rec
+        lock.unlock()
+        saveLedger()
+    }
+
+    func tickPlayback(position: Double, duration: Double, speed: Float, playing: Bool, dt: Double) {
+        guard let id = activeId, position.isFinite else { return }
+        activeLastPos = max(0, position)
+        activeMaxPos = max(activeMaxPos, activeLastPos)
+
+        if playing && dt > 0 && dt < 5 {
+            // Track media seconds watched so replayRatio = totalWatchedSeconds / duration is speed-invariant.
+            let mediaDt = dt * Double(max(0.5, speed))
+            activeWatchedSeconds += mediaDt
+            activeSpeedWeighted += Double(speed) * dt
+            activeSpeedSeconds += dt
+        }
+
+        lock.lock()
+        if var rec = records[id] {
+            if duration > 0 { rec.duration = duration }
+            rec.lastPosition = activeLastPos
+            rec.maxPosition = max(rec.maxPosition, activeMaxPos)
+            if playing && dt > 0 && dt < 5 {
+                let mediaDt = dt * Double(max(0.5, speed))
+                rec.totalWatchedSeconds += mediaDt
+                rec.speedWeightedSum += Double(speed) * dt
+                rec.speedSampleSeconds += dt
+            }
+            rec.lastWatchedAt = Date().timeIntervalSince1970
+            records[id] = rec
+        }
+        lock.unlock()
+
+        dirtyTicks += 1
+        if dirtyTicks >= 20 { // Persist every ~5 seconds (0.25s observer)
+            dirtyTicks = 0
+            saveLedger()
+        }
+    }
+
+    func recordRewind() {
+        guard let id = activeId else { return }
+        activeRewinds += 1
+        lock.lock()
+        if var rec = records[id] {
+            rec.rewindCount += 1
+            records[id] = rec
+        }
+        lock.unlock()
+    }
+
+    func flushSession(endSession: Bool) {
+        guard let id = activeId else { return }
+        saveLedger()
+        if endSession {
+            lock.lock()
+            let rec = records[id]
+            lock.unlock()
+            if let rec, activeWatchedSeconds >= 5 {
+                let avgSp = activeSpeedSeconds > 0.5 ? (activeSpeedWeighted / activeSpeedSeconds) : 1.0
+                appendRawEvent(RawWatchEvent(
+                    videoId: id, title: rec.title, channel: rec.channel, channelId: rec.channelId,
+                    duration: rec.duration, startedAt: activeStartedAt,
+                    endedAt: Date().timeIntervalSince1970, watchedSeconds: activeWatchedSeconds,
+                    endPosition: activeLastPos, maxPosition: activeMaxPos,
+                    rewindCount: activeRewinds, avgSpeed: avgSp, source: "nanoyt"
+                ))
+            }
+            activeId = nil
+        }
+    }
+
+    func continueItems(limit: Int = 40) -> [NavItem] {
+        lock.lock()
+        let all = Array(records.values)
+        lock.unlock()
+        let filtered = all.filter { rec in
+            guard rec.duration > 30 else { return false }
+            let p = rec.progress
+            return p >= 0.02 && p <= 0.92 && rec.lastPosition >= 10
+        }.sorted { $0.lastWatchedAt > $1.lastWatchedAt }
+        return filtered.prefix(limit).map { toNavItem($0) }
+    }
+
+    func rewatchedItems(longsOnly: Bool, limit: Int = 50) -> [NavItem] {
+        lock.lock()
+        let all = Array(records.values)
+        lock.unlock()
+        let candidates = all.filter { rec in
+            if longsOnly && rec.duration > 0 && rec.duration < 1200 { return false }
+            return rec.spacedReturns >= 2 || rec.replayRatio >= 1.15 || rec.rewindCount >= 3 || rec.sessions >= 2
+        }.sorted { a, b in
+            if abs(a.rewatchScore - b.rewatchScore) > 0.01 { return a.rewatchScore > b.rewatchScore }
+            return a.lastWatchedAt > b.lastWatchedAt
+        }
+        return candidates.prefix(limit).map { toNavItem($0) }
+    }
+
+    func decorate(_ item: NavItem) -> NavItem {
+        guard let rec = record(for: item.id) else { return item }
+        return NavItem(
+            id: item.id, title: item.title, channel: item.channel,
+            channelId: item.channelId ?? rec.channelId,
+            channelURL: item.channelURL ?? rec.channelURL,
+            duration: item.duration ?? (rec.duration > 0 ? rec.duration : nil),
+            publishedAt: item.publishedAt, viewCount: item.viewCount, isShort: item.isShort,
+            progress: rec.progress > 0.02 ? rec.progress : nil,
+            resumeSeconds: savedResumePosition(for: item.id),
+            spacedReturns: rec.spacedReturns, replayRatio: rec.replayRatio,
+            rewindCount: rec.rewindCount, totalWatchedSeconds: rec.totalWatchedSeconds
+        )
+    }
+
+    private func toNavItem(_ rec: WatchRecord) -> NavItem {
+        NavItem(
+            id: rec.id, title: rec.title, channel: rec.channel,
+            channelId: rec.channelId, channelURL: rec.channelURL,
+            duration: rec.duration > 0 ? rec.duration : nil,
+            publishedAt: rec.lastWatchedAt, viewCount: nil, isShort: false,
+            progress: rec.progress > 0.02 ? rec.progress : nil,
+            resumeSeconds: savedResumePosition(for: rec.id),
+            spacedReturns: rec.spacedReturns, replayRatio: rec.replayRatio,
+            rewindCount: rec.rewindCount, totalWatchedSeconds: rec.totalWatchedSeconds
+        )
+    }
+
+    // Parses Google Takeout YouTube watch-history.json cleanly and idempotently.
+    func importTakeout(from fileURL: URL) throws -> (events: Int, videos: Int, rewatched: Int) {
+        let data = try Data(contentsOf: fileURL)
+        guard let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw NSError(domain: "nanoyt", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected JSON array from Google Takeout watch-history.json"])
+        }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        var importedCount = 0
+        var touchedIds = Set<String>()
+
+        lock.lock()
+        for e in entries {
+            guard let titleUrl = e["titleUrl"] as? String,
+                  let vid = extractYouTubeVideoID(from: titleUrl),
+                  let timeStr = e["time"] as? String else { continue }
+            guard let dt = isoFrac.date(from: timeStr) ?? isoPlain.date(from: timeStr) else { continue }
+            let ts = dt.timeIntervalSince1970
+
+            var rawTitle = (e["title"] as? String) ?? "Untitled"
+            if rawTitle.hasPrefix("Watched ") { rawTitle = String(rawTitle.dropFirst(8)) }
+            let subs = e["subtitles"] as? [[String: Any]]
+            let chName = (subs?.first?["name"] as? String) ?? "YouTube"
+            let chURL = subs?.first?["url"] as? String
+            var chId: String? = nil
+            if let u = chURL, let r = u.range(of: "/channel/") {
+                chId = String(u[r.upperBound...]).split(separator: "/").first.map(String.init)
+            }
+
+            var rec = records[vid] ?? WatchRecord(
+                id: vid, title: rawTitle, channel: chName,
+                channelId: chId, channelURL: chURL,
+                duration: 0, sessions: 0, visitTimestamps: [],
+                spacedReturns: 0, totalWatchedSeconds: 0, lastPosition: 0,
+                maxPosition: 0, rewindCount: 0, speedWeightedSum: 0,
+                speedSampleSeconds: 0, lastWatchedAt: ts, firstWatchedAt: ts
+            )
+            // Idempotent deduplication: ignore timestamps within 5s of an already-recorded visit.
+            if !rec.visitTimestamps.contains(where: { abs($0 - ts) < 5 }) {
+                rec.visitTimestamps.append(ts)
+                importedCount += 1
+            }
+            if rec.title == "Untitled" || rec.title.isEmpty { rec.title = rawTitle }
+            if rec.channel == "YouTube" && chName != "YouTube" { rec.channel = chName }
+            if rec.channelId == nil { rec.channelId = chId }
+            if rec.channelURL == nil { rec.channelURL = chURL }
+            rec.firstWatchedAt = min(rec.firstWatchedAt, ts)
+            rec.lastWatchedAt = max(rec.lastWatchedAt, ts)
+            records[vid] = rec
+            touchedIds.insert(vid)
+        }
+
+        var rewatchedCount = 0
+        for vid in touchedIds {
+            if var rec = records[vid] {
+                // Recompute distinct sessions (>30m apart) and spaced returns (>=7d apart).
+                let sorted = rec.visitTimestamps.sorted()
+                var sess = 0
+                var prevSess: TimeInterval = -.greatestFiniteMagnitude
+                for t in sorted {
+                    if (t - prevSess) >= 1800 { sess += 1; prevSess = t }
+                }
+                rec.sessions = max(rec.sessions, sess)
+                rec.recomputeSpacedReturns()
+                if rec.spacedReturns >= 2 || rec.sessions >= 2 { rewatchedCount += 1 }
+                records[vid] = rec
+            }
+        }
+        lock.unlock()
+        saveLedger()
+        return (importedCount, touchedIds.count, rewatchedCount)
+    }
 }
 
 func findYTDLP() -> String? {
@@ -132,7 +709,7 @@ func activeScreen() -> NSScreen {
 
 // MARK: - Local Loopback HLS Master Playlist Server
 // Combines yt-dlp's separate HLS H.264 video + original-language AAC audio playlists
-// so a single AVPlayer decodes 720p/1080p on hardware with zero ffmpeg and zero A/V drift.
+// so a single AVPlayer decodes up to 1080p on hardware with zero ffmpeg and zero A/V drift.
 
 final class HLSBridge {
     private var listener: NWListener?
@@ -168,7 +745,8 @@ final class HLSBridge {
         var seenURLs = Set<String>()
         for v in variants where seenURLs.insert(v.url).inserted {
             let bw = max(250_000, Int(v.tbr * 1000))
-            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bw),RESOLUTION=\(v.width)x\(v.height),CODECS=\"\(v.vcodec),mp4a.40.2\",AUDIO=\"a\"")
+            // Omit RESOLUTION so AVPlayer does not cap a small floating window to 480p; BANDWIDTH still enables ABR fallback.
+            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bw),CODECS=\"\(v.vcodec),mp4a.40.2\",AUDIO=\"a\"")
             lines.append(v.url)
         }
         let m3u8 = lines.joined(separator: "\n") + "\n"
@@ -222,7 +800,7 @@ final class Extractor {
 
     func extract(url: String, completion: @escaping (Result<TrackInfo, Error>) -> Void) {
         // Project only the fields we need so yt-dlp skips megabytes of automatic_captions.
-        let template = "%(.{title,channel,uploader,duration,url,http_headers,formats,chapters})#j"
+        let template = "%(.{id,title,channel,uploader,channel_id,channel_url,uploader_url,duration,url,http_headers,formats,chapters})#j"
         let browser = CookieBrowser.current
         let cookieArgs = browser == .off ? [] : ["--cookies-from-browser", browser.rawValue]
         let defaultArgs = cookieArgs + ["--no-playlist", "--no-warnings", "--print", template, url]
@@ -309,9 +887,9 @@ final class Extractor {
         }
     }
 
-    func search(query: String, completion: @escaping (Result<[SearchResult], Error>) -> Void) {
-        // Fetch 10 candidates so we still return 5 playable videos after filtering out channels/playlists.
-        runYTDLP(args: ["ytsearch10:\(query)", "--flat-playlist", "-J", "--no-warnings"]) { result in
+    func search(query: String, completion: @escaping (Result<[NavItem], Error>) -> Void) {
+        // Fetch 20 candidates so we return up to 15 playable videos after filtering out channels/playlists.
+        runYTDLP(args: ["ytsearch20:\(query)", "--flat-playlist", "-J", "--no-warnings"]) { result in
             switch result {
             case .failure(let err):
                 completion(.failure(err))
@@ -323,6 +901,58 @@ final class Extractor {
                     completion(.failure(error))
                 }
             }
+        }
+    }
+
+    func fetchChannel(url: String, limit: Int = 30, completion: @escaping (Result<ChannelListing, Error>) -> Void) {
+        let target = parseChannelInput(url) ?? url
+        runYTDLP(args: ["--flat-playlist", "--playlist-end", "\(limit)", "-J", "--no-warnings", target]) { result in
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let data):
+                do {
+                    let listing = try Self.parseChannel(data, fallbackURL: target)
+                    completion(.success(listing))
+                } catch {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    func fetchPinnedRSS(channels: [PinnedChannel], completion: @escaping ([NavItem]) -> Void) {
+        guard !channels.isEmpty else { DispatchQueue.main.async { completion([]) }; return }
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var merged: [NavItem] = []
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: cfg)
+
+        for ch in channels {
+            guard let rssURL = URL(string: "https://www.youtube.com/feeds/videos.xml?channel_id=\(ch.id)") else { continue }
+            group.enter()
+            var req = URLRequest(url: rssURL)
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            session.dataTask(with: req) { data, resp, _ in
+                defer { group.leave() }
+                guard (resp as? HTTPURLResponse)?.statusCode == 200, let data else { return }
+                let parsed = YouTubeRSSParser.parse(data: data, fallbackChannel: ch)
+                lock.lock()
+                merged.append(contentsOf: parsed)
+                lock.unlock()
+            }.resume()
+        }
+
+        group.notify(queue: .main) {
+            session.finishTasksAndInvalidate()
+            var seen = Set<String>()
+            let unique = merged
+                .sorted { ($0.publishedAt ?? 0) > ($1.publishedAt ?? 0) }
+                .filter { seen.insert($0.id).inserted }
+            completion(unique)
         }
     }
 
@@ -386,8 +1016,13 @@ final class Extractor {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "nanoyt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid yt-dlp JSON"])
         }
+        let videoId = (root["id"] as? String) ?? extractYouTubeVideoID(from: sourceURL) ?? ""
         let title = root["title"] as? String ?? "Untitled"
         let channel = (root["channel"] as? String) ?? (root["uploader"] as? String) ?? "YouTube"
+        let channelId = root["channel_id"] as? String
+        let channelURL = (root["channel_url"] as? String)
+            ?? (root["uploader_url"] as? String)
+            ?? channelId.map { "https://www.youtube.com/channel/\($0)" }
         let duration = (root["duration"] as? Double) ?? Double(root["duration"] as? Int ?? 0)
         let formats = root["formats"] as? [[String: Any]] ?? []
 
@@ -437,8 +1072,7 @@ final class Extractor {
         }
 
         let hlsLow = bestHLSVideo(maxHeight: 480)
-        let hls720 = bestHLSVideo(maxHeight: 720)
-        let hls1080 = bestHLSVideo(maxHeight: 1080)
+        let hlsVideo = bestHLSVideo(maxHeight: 1080)
 
         // 4. Progressive muxed MP4 fallback (format 18 etc.)
         let muxedMP4s = formats.filter { f in
@@ -457,7 +1091,7 @@ final class Extractor {
             ?? (root["http_headers"] as? [String: String])
             ?? [:]
 
-        if hls720 == nil && hls1080 == nil && fallbackMP4 == nil && directAudioURL == nil {
+        if hlsVideo == nil && fallbackMP4 == nil && directAudioURL == nil {
             throw NSError(domain: "nanoyt", code: 3, userInfo: [NSLocalizedDescriptionKey: "No playable H.264/AAC stream found"])
         }
 
@@ -471,8 +1105,11 @@ final class Extractor {
 
         return TrackInfo(
             sourceURL: sourceURL,
-            title: title, channel: channel, duration: duration,
-            hlsLow: hlsLow, hls720: hls720, hls1080: hls1080,
+            videoId: videoId,
+            title: title, channel: channel,
+            channelId: channelId, channelURL: channelURL,
+            duration: duration,
+            hlsLow: hlsLow, hlsVideo: hlsVideo,
             hlsAudioURL: hlsAudioURL, directAudioURL: directAudioURL,
             fallbackMP4URL: fallbackMP4, headers: headers,
             chapters: chapters
@@ -545,23 +1182,145 @@ final class Extractor {
         return cues
     }
 
-    private static func parseSearch(_ data: Data) throws -> [SearchResult] {
+    private static func parseSearch(_ data: Data) throws -> [NavItem] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = root["entries"] as? [[String: Any]] else {
             return []
         }
         // Keep only playable video entries (skip YoutubeTab channels/playlists whose UC.../PL... IDs fail).
-        let videos: [SearchResult] = entries.compactMap { e in
+        let videos: [NavItem] = entries.compactMap { e in
             guard let id = e["id"] as? String,
                   let title = e["title"] as? String,
                   id.count == 11 else { return nil }
             if let ieKey = e["ie_key"] as? String, ieKey != "Youtube" { return nil }
             if (e["_type"] as? String) == "playlist" { return nil }
             let channel = (e["channel"] as? String) ?? (e["uploader"] as? String) ?? "YouTube"
+            let chId = e["channel_id"] as? String
+            let chURL = (e["channel_url"] as? String) ?? (e["uploader_url"] as? String)
+                ?? chId.map { "https://www.youtube.com/channel/\($0)" }
             let dur = (e["duration"] as? Double) ?? (e["duration"] as? Int).map(Double.init)
-            return SearchResult(id: id, title: title, channel: channel, duration: dur)
+            let views = (e["view_count"] as? Int) ?? (e["view_count"] as? Double).map(Int.init)
+            return NavItem(
+                id: id, title: title, channel: channel,
+                channelId: chId, channelURL: chURL,
+                duration: dur, publishedAt: nil, viewCount: views, isShort: false,
+                progress: nil, resumeSeconds: nil, spacedReturns: 0, replayRatio: 0,
+                rewindCount: 0, totalWatchedSeconds: 0
+            )
         }
-        return Array(videos.prefix(5))
+        return Array(videos.prefix(15))
+    }
+
+    private static func parseChannel(_ data: Data, fallbackURL: String) throws -> ChannelListing {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "nanoyt", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid channel JSON"])
+        }
+        let chId = root["channel_id"] as? String
+        let chName = (root["channel"] as? String)
+            ?? (root["uploader"] as? String)
+            ?? (root["title"] as? String)?.replacingOccurrences(of: " - Videos", with: "")
+            ?? "Channel"
+        let chURL = (root["channel_url"] as? String)
+            ?? (root["uploader_url"] as? String)
+            ?? chId.map { "https://www.youtube.com/channel/\($0)" }
+            ?? fallbackURL
+
+        var rawEntries = root["entries"] as? [[String: Any]] ?? []
+        // Some channel URLs return nested tab playlists (Videos / Shorts / Live); flatten first Videos tab if needed.
+        if let first = rawEntries.first, (first["_type"] as? String) == "playlist",
+           let nested = first["entries"] as? [[String: Any]] {
+            rawEntries = nested
+        }
+
+        let items: [NavItem] = rawEntries.compactMap { e in
+            guard let id = e["id"] as? String,
+                  let title = e["title"] as? String,
+                  id.count == 11 else { return nil }
+            let dur = (e["duration"] as? Double) ?? (e["duration"] as? Int).map(Double.init)
+            let views = (e["view_count"] as? Int) ?? (e["view_count"] as? Double).map(Int.init)
+            let pub = (e["timestamp"] as? Double) ?? (e["release_timestamp"] as? Double)
+            return NavItem(
+                id: id, title: title, channel: chName,
+                channelId: chId, channelURL: chURL,
+                duration: dur, publishedAt: pub, viewCount: views, isShort: false,
+                progress: nil, resumeSeconds: nil, spacedReturns: 0, replayRatio: 0,
+                rewindCount: 0, totalWatchedSeconds: 0
+            )
+        }
+        return ChannelListing(channelId: chId, channelName: chName, channelURL: chURL, items: items)
+    }
+}
+
+private final class YouTubeRSSParser: NSObject, XMLParserDelegate {
+    private let fallbackChannel: PinnedChannel
+    private var items: [NavItem] = []
+    private var inEntry = false
+    private var currentElement = ""
+    private var currentText = ""
+    private var vid = ""
+    private var title = ""
+    private var author = ""
+    private var chId = ""
+    private var published: TimeInterval?
+    private var isShort = false
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    init(fallbackChannel: PinnedChannel) {
+        self.fallbackChannel = fallbackChannel
+    }
+
+    static func parse(data: Data, fallbackChannel: PinnedChannel) -> [NavItem] {
+        let p = YouTubeRSSParser(fallbackChannel: fallbackChannel)
+        let parser = XMLParser(data: data)
+        parser.delegate = p
+        parser.parse()
+        return p.items
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        currentElement = elementName
+        currentText = ""
+        if elementName == "entry" {
+            inEntry = true
+            vid = ""; title = ""; author = fallbackChannel.name; chId = fallbackChannel.id
+            published = nil; isShort = false
+        } else if inEntry && elementName == "link", let href = attributeDict["href"] {
+            if href.contains("/shorts/") { isShort = true }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inEntry { currentText += string }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        guard inEntry else { return }
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "yt:videoId": vid = trimmed
+        case "title": if title.isEmpty { title = trimmed }
+        case "name": if !trimmed.isEmpty { author = trimmed }
+        case "yt:channelId": if !trimmed.isEmpty { chId = trimmed }
+        case "published": published = Self.isoFormatter.date(from: trimmed)?.timeIntervalSince1970
+        case "entry":
+            inEntry = false
+            if vid.count == 11 && !title.isEmpty {
+                items.append(NavItem(
+                    id: vid, title: title, channel: author,
+                    channelId: chId, channelURL: fallbackChannel.url,
+                    duration: nil, publishedAt: published, viewCount: nil, isShort: isShort,
+                    progress: nil, resumeSeconds: nil, spacedReturns: 0, replayRatio: 0,
+                    rewindCount: 0, totalWatchedSeconds: 0
+                ))
+            }
+        default: break
+        }
+        currentText = ""
     }
 }
 
@@ -596,6 +1355,88 @@ final class ChapterTicksView: NSView {
     }
 }
 
+// MARK: - Vertical Hover Volume Slider
+
+final class VerticalVolumeControl: NSView {
+    var value: Float = 1.0 {
+        didSet {
+            let clamped = min(1, max(0, value))
+            if clamped != value { value = clamped }
+            needsDisplay = true
+        }
+    }
+    private(set) var isDragging = false
+    var onChange: (Float) -> Void = { _ in }
+    var onDragEnd: () -> Void = {}
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.92).cgColor
+        layer?.cornerRadius = 11
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        layer?.borderWidth = 1
+        toolTip = "Volume (↑/↓)"
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var padY: CGFloat { 11 }
+    private var trackHeight: CGFloat { max(1, bounds.height - padY * 2) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let trackW: CGFloat = 4
+        let trackX = (bounds.width - trackW) / 2
+        let trackRect = NSRect(x: trackX, y: padY, width: trackW, height: trackHeight)
+
+        NSColor.white.withAlphaComponent(0.24).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: 2, yRadius: 2).fill()
+
+        let fillH = trackHeight * CGFloat(value)
+        if fillH > 0.5 {
+            let fillRect = NSRect(x: trackX, y: padY, width: trackW, height: fillH)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: fillRect, xRadius: 2, yRadius: 2).fill()
+        }
+
+        let knobD: CGFloat = 10
+        let knobY = padY + fillH - knobD / 2
+        let knobRect = NSRect(x: (bounds.width - knobD) / 2, y: knobY, width: knobD, height: knobD)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+        shadow.shadowBlurRadius = 3
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.set()
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: knobRect).fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func updateFromEvent(_ event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let ratio = min(1, max(0, (pt.y - padY) / trackHeight))
+        value = Float(ratio)
+        onChange(value)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        updateFromEvent(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        updateFromEvent(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isDragging = false
+        onDragEnd()
+    }
+}
+
 // MARK: - Hover Video Player View
 
 final class PlayerView: NSView {
@@ -611,10 +1452,9 @@ final class PlayerView: NSView {
     private let ticksView = ChapterTicksView()
     private let playBtn = NSButton()
     private let speedBtn = NSButton()
-    private let qualityBtn = NSButton()
     private let ccBtn = NSButton()
     private let muteBtn = NSButton()
-    private let volumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let volumePopup = VerticalVolumeControl()
     private let captionBox = NSView()
     private let captionLabel = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -627,16 +1467,18 @@ final class PlayerView: NSView {
     var onPrevChapter: () -> Void = {}
     var onNextChapter: () -> Void = {}
     var onCycleSpeed: () -> Void = {}
-    var onToggleQuality: () -> Void = {}
     var onToggleCaptions: () -> Void = {}
     var onToggleMute: () -> Void = {}
     var onVolumeChange: (Float) -> Void = { _ in }
+    var onBrowseChannel: () -> Void = {}
     var onToggleAudioOnly: () -> Void = {}
     var onClose: () -> Void = {}
 
     private var duration: Double = 0
     private var hasChapters = false
     private var isHovered = false
+    private var volumePopupVisible = false
+    private var volumeHideTask: DispatchWorkItem?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -652,7 +1494,7 @@ final class PlayerView: NSView {
         setupOverlay()
         setupSpinner()
 
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self)
         addTrackingArea(area)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -703,15 +1545,17 @@ final class PlayerView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        let channelBtn = iconBtn("person.crop.rectangle", size: 12.5, tip: "Browse Channel (G)", action: #selector(channelTap))
         let audioBtn = iconBtn("headphones", size: 13, tip: "Audio-Only Pill (A)", action: #selector(audioTap))
         let closeBtn = iconBtn("xmark", size: 12, tip: "Close", action: #selector(closeTap))
+        channelBtn.setContentHuggingPriority(.required, for: .horizontal)
         audioBtn.setContentHuggingPriority(.required, for: .horizontal)
         closeBtn.setContentHuggingPriority(.required, for: .horizontal)
 
         let topSpacer = NSView()
         topSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
 
-        let topStack = NSStackView(views: [titleLabel, topSpacer, audioBtn, closeBtn])
+        let topStack = NSStackView(views: [titleLabel, topSpacer, channelBtn, audioBtn, closeBtn])
         topStack.spacing = 8
         topStack.alignment = .centerY
         topStack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
@@ -780,26 +1624,25 @@ final class PlayerView: NSView {
             b.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
             b.toolTip = tip
         }
-        stylePill(speedBtn, title: "1x", tip: "Playback Speed", action: #selector(speedTap))
-        stylePill(qualityBtn, title: "720p", tip: "Toggle 720p / 1080p", action: #selector(qualityTap))
+        stylePill(speedBtn, title: "1x", tip: "Playback Speed (S)", action: #selector(speedTap))
         stylePill(ccBtn, title: "CC", tip: "Toggle Subtitles (C)", action: #selector(ccTap))
 
         muteBtn.target = self; muteBtn.action = #selector(muteTap)
         muteBtn.isBordered = false; muteBtn.contentTintColor = .white
         muteBtn.symbolConfiguration = .init(pointSize: 12.5, weight: .semibold)
         muteBtn.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Mute")
-        muteBtn.toolTip = "Mute (M)"
+        muteBtn.toolTip = "Mute (M) · Hover for Volume"
 
-        volumeSlider.target = self
-        volumeSlider.action = #selector(volumeChanged(_:))
-        volumeSlider.isContinuous = true
-        volumeSlider.controlSize = .mini
-        volumeSlider.toolTip = "Volume (↑/↓)"
+        volumePopup.isHidden = true
+        volumePopup.alphaValue = 0
+        volumePopup.onChange = { [weak self] v in self?.onVolumeChange(v) }
+        volumePopup.onDragEnd = { [weak self] in self?.handleVolumeDragEnd() }
+        overlay.addSubview(volumePopup)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, ccBtn, speedBtn, qualityBtn, muteBtn, volumeSlider])
+        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, ccBtn, speedBtn, muteBtn])
         controlsRow.spacing = 7
         controlsRow.alignment = .centerY
 
@@ -813,9 +1656,7 @@ final class PlayerView: NSView {
 
         NSLayoutConstraint.activate([
             ccBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
-            speedBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
-            qualityBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
-            volumeSlider.widthAnchor.constraint(equalToConstant: 48),
+            speedBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 32),
             vStack.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
             vStack.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
             vStack.topAnchor.constraint(equalTo: bottomBar.topAnchor),
@@ -860,7 +1701,88 @@ final class PlayerView: NSView {
         overlay.frame = bounds
         topBar.frame = NSRect(x: 0, y: bounds.height - 30, width: bounds.width, height: 30)
         bottomBar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bottomBarHeight)
+        bottomBar.layoutSubtreeIfNeeded()
+        layoutVolumePopup()
         layoutCaptionBox()
+    }
+
+    private func layoutVolumePopup() {
+        let muteRect = convert(muteBtn.bounds, from: muteBtn)
+        guard muteRect.width > 0 else { return }
+        let w: CGFloat = 28
+        let y = muteRect.maxY + 4
+        let topLimit = bounds.height - topBar.frame.height - 6
+        let h = max(44, min(92, topLimit - y))
+        let x = min(bounds.width - w - 6, max(6, muteRect.midX - w / 2))
+        volumePopup.frame = NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func isPointInVolumeZone(_ pt: NSPoint) -> Bool {
+        let muteRect = convert(muteBtn.bounds, from: muteBtn).insetBy(dx: -6, dy: -6)
+        if muteRect.contains(pt) { return true }
+        guard volumePopupVisible else { return false }
+        let pop = volumePopup.frame
+        let minX = min(muteRect.minX, pop.minX) - 6
+        let maxX = max(muteRect.maxX, pop.maxX) + 6
+        let minY = min(muteRect.minY, pop.minY)
+        let maxY = max(muteRect.maxY, pop.maxY) + 4
+        return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).contains(pt)
+    }
+
+    private func showVolumePopup() {
+        volumeHideTask?.cancel()
+        volumeHideTask = nil
+        guard !volumePopupVisible else { return }
+        volumePopupVisible = true
+        bottomBar.layoutSubtreeIfNeeded()
+        layoutVolumePopup()
+        volumePopup.isHidden = false
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            volumePopup.animator().alphaValue = 1
+        }
+    }
+
+    private func scheduleHideVolumePopup() {
+        guard volumePopupVisible, volumeHideTask == nil else { return }
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, !self.volumePopup.isDragging else { return }
+            self.hideVolumePopup(animated: true)
+        }
+        volumeHideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: task)
+    }
+
+    private func hideVolumePopup(animated: Bool) {
+        volumeHideTask?.cancel()
+        volumeHideTask = nil
+        guard volumePopupVisible else { return }
+        volumePopupVisible = false
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                volumePopup.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                guard let self, !self.volumePopupVisible else { return }
+                self.volumePopup.isHidden = true
+            })
+        } else {
+            volumePopup.alphaValue = 0
+            volumePopup.isHidden = true
+        }
+    }
+
+    private func handleVolumeDragEnd() {
+        guard let win = window else { hideVolumePopup(animated: false); return }
+        let pt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+        if !bounds.contains(pt) {
+            isHovered = false
+            hideVolumePopup(animated: false)
+            layoutCaptionBox()
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.18; overlay.animator().alphaValue = 0 }
+        } else if !isPointInVolumeZone(pt) {
+            hideVolumePopup(animated: true)
+        }
     }
 
     private func layoutCaptionBox() {
@@ -880,8 +1802,20 @@ final class PlayerView: NSView {
         NSAnimationContext.runAnimationGroup { $0.duration = 0.14; overlay.animator().alphaValue = 1 }
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        guard isHovered else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if isPointInVolumeZone(pt) {
+            showVolumePopup()
+        } else if !volumePopup.isDragging {
+            scheduleHideVolumePopup()
+        }
+    }
+
     override func mouseExited(with event: NSEvent) {
+        if volumePopup.isDragging { return }
         isHovered = false
+        hideVolumePopup(animated: false)
         layoutCaptionBox()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.18; overlay.animator().alphaValue = 0 }
     }
@@ -913,7 +1847,7 @@ final class PlayerView: NSView {
         }
     }
 
-    func update(title: String, chapterText: String?, elapsed: Double, duration: Double, playing: Bool, speed: Float, quality: Quality, canToggle1080: Bool, ccOn: Bool, ccLoading: Bool, muted: Bool, volume: Float) {
+    func update(title: String, chapterText: String?, elapsed: Double, duration: Double, playing: Bool, speed: Float, ccOn: Bool, ccLoading: Bool, muted: Bool, volume: Float) {
         titleLabel.stringValue = title
         if let chapterText { chapterLabel.stringValue = chapterText }
         self.duration = duration
@@ -922,15 +1856,12 @@ final class PlayerView: NSView {
         }
         timeLabel.stringValue = "\(formatTime(elapsed)) / \(formatTime(duration))"
         playBtn.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: "Play/Pause")
-        speedBtn.title = speed == 1.0 ? "1x" : (speed == 2.0 ? "2x" : String(format: "%.2gx", speed))
-        qualityBtn.title = quality.rawValue
-        qualityBtn.isEnabled = canToggle1080
-        qualityBtn.alphaValue = canToggle1080 ? 1.0 : 0.45
+        speedBtn.title = formatSpeed(speed)
         ccBtn.title = ccLoading ? "…" : "CC"
         ccBtn.layer?.backgroundColor = (ccOn ? NSColor.systemRed.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.18)).cgColor
         let volSym = (muted || volume <= 0.001) ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
         muteBtn.image = NSImage(systemSymbolName: volSym, accessibilityDescription: "Mute")
-        volumeSlider.doubleValue = muted ? 0 : Double(volume)
+        volumePopup.value = muted ? 0 : volume
     }
 
     @objc private func playTap() { onPlayPause() }
@@ -939,10 +1870,9 @@ final class PlayerView: NSView {
     @objc private func prevChapTap() { onPrevChapter() }
     @objc private func nextChapTap() { onNextChapter() }
     @objc private func speedTap() { onCycleSpeed() }
-    @objc private func qualityTap() { onToggleQuality() }
     @objc private func ccTap() { onToggleCaptions() }
     @objc private func muteTap() { onToggleMute() }
-    @objc private func volumeChanged(_ sender: NSSlider) { onVolumeChange(Float(sender.doubleValue)) }
+    @objc private func channelTap() { onBrowseChannel() }
     @objc private func audioTap() { onToggleAudioOnly() }
     @objc private func closeTap() { onClose() }
     @objc private func scrubChanged(_ sender: NSSlider) {
@@ -1027,7 +1957,7 @@ final class AudioPillView: NSView {
 
     func update(title: String, elapsed: Double, duration: Double, playing: Bool, speed: Float, muted: Bool) {
         titleLabel.stringValue = title
-        let sp = speed == 1.0 ? "" : " · \(speed == 2.0 ? "2x" : String(format: "%.2gx", speed))"
+        let sp = speed == 1.0 ? "" : " · \(formatSpeed(speed))"
         metaLabel.stringValue = "\(formatTime(elapsed)) / \(formatTime(duration))\(sp)"
         playBtn.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: "Play/Pause")
         muteBtn.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", accessibilityDescription: "Mute")
@@ -1041,23 +1971,215 @@ final class AudioPillView: NSView {
 
 // MARK: - Spotlight-Style Floating Launcher Panel (URL + Search over Full-Screen Spaces)
 
+// MARK: - Spotlight-Style Scrollable Navigator HUD (⌘⇧Y)
+
+enum NavTab: Int, CaseIterable {
+    case channel = 0
+    case pinned = 1
+    case rewatched = 2
+    case continueTab = 3
+
+    var title: String {
+        switch self {
+        case .channel: return "Channel"
+        case .pinned: return "Pinned"
+        case .rewatched: return "Rewatched"
+        case .continueTab: return "Continue"
+        }
+    }
+}
+
+private final class PaddedPillButton: NSButton {
+    override var intrinsicContentSize: NSSize {
+        let s = super.intrinsicContentSize
+        return NSSize(width: s.width + 14, height: max(22, s.height))
+    }
+}
+
+private final class NavRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let rect = bounds.insetBy(dx: 2, dy: 1)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        NSColor.white.withAlphaComponent(0.14).setFill()
+        path.fill()
+    }
+}
+
+private final class NavRowCellView: NSView {
+    var videoId: String = ""
+    let thumbBox = NSView()
+    let thumbImg = NSImageView()
+    let progressTrack = NSView()
+    let progressFill = NSView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let subLabel = NSTextField(labelWithString: "")
+    private var progressFillWidth: NSLayoutConstraint!
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        thumbBox.wantsLayer = true
+        thumbBox.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        thumbBox.layer?.cornerRadius = 5
+        thumbBox.layer?.masksToBounds = true
+        thumbBox.translatesAutoresizingMaskIntoConstraints = false
+
+        thumbImg.imageScaling = .scaleAxesIndependently
+        thumbImg.wantsLayer = true
+        thumbImg.layer?.contentsGravity = .resizeAspectFill
+        thumbImg.translatesAutoresizingMaskIntoConstraints = false
+        thumbBox.addSubview(thumbImg)
+
+        progressTrack.wantsLayer = true
+        progressTrack.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        progressTrack.isHidden = true
+        progressTrack.translatesAutoresizingMaskIntoConstraints = false
+
+        progressFill.wantsLayer = true
+        progressFill.layer?.backgroundColor = NSColor.systemRed.cgColor
+        progressFill.translatesAutoresizingMaskIntoConstraints = false
+        progressTrack.addSubview(progressFill)
+        thumbBox.addSubview(progressTrack)
+
+        titleLabel.textColor = .white
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        subLabel.textColor = NSColor.white.withAlphaComponent(0.65)
+        subLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        subLabel.lineBreakMode = .byTruncatingTail
+        subLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLabel, subLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(thumbBox)
+        addSubview(textStack)
+
+        progressFillWidth = progressFill.widthAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            thumbBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            thumbBox.centerYAnchor.constraint(equalTo: centerYAnchor),
+            thumbBox.widthAnchor.constraint(equalToConstant: 76),
+            thumbBox.heightAnchor.constraint(equalToConstant: 43),
+
+            thumbImg.leadingAnchor.constraint(equalTo: thumbBox.leadingAnchor),
+            thumbImg.trailingAnchor.constraint(equalTo: thumbBox.trailingAnchor),
+            thumbImg.topAnchor.constraint(equalTo: thumbBox.topAnchor),
+            thumbImg.bottomAnchor.constraint(equalTo: thumbBox.bottomAnchor),
+
+            progressTrack.leadingAnchor.constraint(equalTo: thumbBox.leadingAnchor),
+            progressTrack.trailingAnchor.constraint(equalTo: thumbBox.trailingAnchor),
+            progressTrack.bottomAnchor.constraint(equalTo: thumbBox.bottomAnchor),
+            progressTrack.heightAnchor.constraint(equalToConstant: 3),
+
+            progressFill.leadingAnchor.constraint(equalTo: progressTrack.leadingAnchor),
+            progressFill.topAnchor.constraint(equalTo: progressTrack.topAnchor),
+            progressFill.bottomAnchor.constraint(equalTo: progressTrack.bottomAnchor),
+            progressFillWidth,
+
+            textStack.leadingAnchor.constraint(equalTo: thumbBox.trailingAnchor, constant: 10),
+            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(item: NavItem, tab: NavTab?, isSearch: Bool) {
+        videoId = item.id
+        titleLabel.stringValue = item.title
+
+        var parts: [String] = []
+        if isSearch || tab != .channel {
+            parts.append(item.channel)
+        }
+        if tab == .continueTab, let resume = item.resumeSeconds, let dur = item.duration {
+            parts.append("Resume \(formatTime(resume)) / \(formatTime(dur))")
+        } else if let dur = item.duration, dur > 0 {
+            parts.append(formatTime(dur))
+        } else if item.isShort {
+            parts.append("Short")
+        }
+
+        if tab == .rewatched {
+            if item.spacedReturns >= 2 { parts.append("\(item.spacedReturns)× returns") }
+            if item.replayRatio >= 1.15 { parts.append(String(format: "%.1f× replayed", item.replayRatio)) }
+            if item.rewindCount >= 2 { parts.append("\(item.rewindCount)↺") }
+            if item.totalWatchedSeconds >= 60 {
+                parts.append("\(Int(round(item.totalWatchedSeconds / 60)))m")
+            }
+        } else {
+            if let pub = item.publishedAt { parts.append(formatRelativeDate(pub)) }
+            if let views = item.viewCount, views > 0 { parts.append("\(formatViews(views)) views") }
+            if item.spacedReturns >= 2 { parts.append("\(item.spacedReturns)×") }
+            else if item.replayRatio >= 1.15 { parts.append(String(format: "%.1f×", item.replayRatio)) }
+        }
+        subLabel.stringValue = parts.joined(separator: "  ·  ")
+
+        if let p = item.progress, p > 0.02 {
+            progressTrack.isHidden = false
+            progressFillWidth.constant = CGFloat(min(1, max(0, p))) * 76
+        } else {
+            progressTrack.isHidden = true
+            progressFillWidth.constant = 0
+        }
+
+        if let cached = ThumbLoader.shared.cached(videoId: item.id) {
+            thumbImg.image = cached
+        } else {
+            thumbImg.image = nil
+            let targetId = item.id
+            ThumbLoader.shared.load(videoId: targetId) { [weak self] img in
+                guard let self, self.videoId == targetId else { return }
+                self.thumbImg.image = img
+            }
+        }
+    }
+}
+
 final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let panel: FloatingPanel
     private let bg = NSVisualEffectView()
     private let input = NSTextField()
     private let spinner = NSProgressIndicator()
-    private let hintLabel = NSTextField(labelWithString: "Enter URL or search · ⌘⇧Y toggle · Esc close")
+    private let tabBar = NSStackView()
+    private var tabButtons: [NavTab: NSButton] = [:]
+    private let subBar = NSStackView()
+    private let hintLabel = NSTextField(labelWithString: "")
     private let scroll = NSScrollView()
     private let table = NSTableView()
-    private var results: [SearchResult] = []
+
+    private var activeTab: NavTab = .channel
+    private var isSearchMode = false
+    private var lastSearchedQuery = ""
+    private var isShowingOpenPanel = false
+
+    private var searchItems: [NavItem] = []
+    private var channelListing: ChannelListing?
+    private var pinnedFeedItems: [NavItem] = []
+    private var visibleItems: [NavItem] = []
+
+    private var longsOnly = false
+    private var hideShortsInPinned = true
     private var previousApp: NSRunningApplication?
 
-    var onSelectURL: (String) -> Void = { _ in }
+    var onSelectURL: (String, Double?) -> Void = { _, _ in }
     var onSearch: (String) -> Void = { _ in }
+    var onFetchChannel: (String) -> Void = { _ in }
+    var onFetchPinned: ([PinnedChannel]) -> Void = { _ in }
+    var onCurrentChannel: () -> (id: String?, name: String, url: String)? = { nil }
+
+    private let panelWidth: CGFloat = 540
+    private let rowHeight: CGFloat = 56
+    private let headerHeight: CGFloat = 114
 
     override init() {
         panel = FloatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 84),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 114),
             styleMask: [.borderless],
             backing: .buffered, defer: false
         )
@@ -1085,12 +2207,12 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         icon.symbolConfiguration = .init(pointSize: 17, weight: .semibold)
         icon.setContentHuggingPriority(.required, for: .horizontal)
 
-        input.placeholderString = "Paste YouTube URL or search YouTube..."
+        input.placeholderString = "Paste URL, @handle, or search YouTube..."
         input.isBordered = false
         input.drawsBackground = false
         input.focusRingType = .none
         input.textColor = .white
-        input.font = .systemFont(ofSize: 15, weight: .regular)
+        input.font = .systemFont(ofSize: 14.5, weight: .regular)
         input.delegate = self
 
         spinner.style = .spinning
@@ -1101,19 +2223,40 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         let topRow = NSStackView(views: [icon, input, spinner])
         topRow.spacing = 10
         topRow.alignment = .centerY
-        topRow.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 8, right: 16)
+        topRow.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 6, right: 16)
         topRow.translatesAutoresizingMaskIntoConstraints = false
+
+        tabBar.orientation = .horizontal
+        tabBar.spacing = 6
+        tabBar.alignment = .centerY
+        tabBar.translatesAutoresizingMaskIntoConstraints = false
+        for tab in NavTab.allCases {
+            let b = makePillButton(title: tab.title, action: #selector(tabClicked(_:)))
+            b.tag = tab.rawValue
+            tabButtons[tab] = b
+            tabBar.addArrangedSubview(b)
+        }
+        let tabSpacer = NSView()
+        tabSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        tabBar.addArrangedSubview(tabSpacer)
+
+        subBar.orientation = .horizontal
+        subBar.spacing = 6
+        subBar.alignment = .centerY
+        subBar.translatesAutoresizingMaskIntoConstraints = false
 
         hintLabel.textColor = NSColor.white.withAlphaComponent(0.55)
         hintLabel.font = .systemFont(ofSize: 11)
+        hintLabel.lineBreakMode = .byTruncatingTail
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("res"))
-        col.width = 456
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("nav"))
+        col.width = panelWidth - 20
         table.addTableColumn(col)
         table.headerView = nil
         table.backgroundColor = .clear
-        table.rowHeight = 46
+        table.rowHeight = rowHeight
+        table.intercellSpacing = NSSize(width: 0, height: 2)
         table.selectionHighlightStyle = .regular
         table.dataSource = self
         table.delegate = self
@@ -1122,11 +2265,15 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
 
         scroll.documentView = table
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = false
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
         scroll.isHidden = true
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         bg.addSubview(topRow)
+        bg.addSubview(tabBar)
+        bg.addSubview(subBar)
         bg.addSubview(hintLabel)
         bg.addSubview(scroll)
 
@@ -1135,13 +2282,23 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
             topRow.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
             topRow.topAnchor.constraint(equalTo: bg.topAnchor),
 
+            tabBar.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 14),
+            tabBar.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -14),
+            tabBar.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 2),
+            tabBar.heightAnchor.constraint(equalToConstant: 24),
+
+            subBar.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 14),
+            subBar.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -14),
+            subBar.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 6),
+            subBar.heightAnchor.constraint(equalToConstant: 22),
+
             hintLabel.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 16),
             hintLabel.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -16),
-            hintLabel.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 2),
+            hintLabel.topAnchor.constraint(equalTo: subBar.bottomAnchor, constant: 4),
 
             scroll.leadingAnchor.constraint(equalTo: bg.leadingAnchor, constant: 8),
             scroll.trailingAnchor.constraint(equalTo: bg.trailingAnchor, constant: -8),
-            scroll.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 8),
+            scroll.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 6),
             scroll.bottomAnchor.constraint(equalTo: bg.bottomAnchor, constant: -8)
         ])
 
@@ -1150,8 +2307,28 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
         ) { [weak self] _ in
-            self?.hide(restoreFocus: false)
+            guard let self, !self.isShowingOpenPanel else { return }
+            self.hide(restoreFocus: false)
         }
+    }
+
+    private func makePillButton(title: String, action: Selector, fontSize: CGFloat = 11) -> NSButton {
+        let b = PaddedPillButton(title: title, target: self, action: action)
+        b.isBordered = false
+        b.wantsLayer = true
+        b.layer?.cornerRadius = 6
+        b.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        b.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+        b.font = .systemFont(ofSize: fontSize, weight: .medium)
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        return b
+    }
+
+    private func stylePill(_ b: NSButton, active: Bool, accent: NSColor = NSColor.white.withAlphaComponent(0.28)) {
+        b.layer?.backgroundColor = (active ? accent : NSColor.white.withAlphaComponent(0.10)).cgColor
+        b.contentTintColor = active ? .white : NSColor.white.withAlphaComponent(0.78)
     }
 
     func toggle() {
@@ -1159,32 +2336,54 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         show()
     }
 
-    func show() {
+    func openToChannel(url: String, name: String? = nil) {
+        show(forcedTab: .channel, channelToLoad: (url, name))
+    }
+
+    func show(forcedTab: NavTab? = nil, channelToLoad: (String, String?)? = nil) {
         let front = NSWorkspace.shared.frontmostApplication
         if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = front
         }
-        results = []
-        table.reloadData()
-        scroll.isHidden = true
+        isSearchMode = false
+        lastSearchedQuery = ""
         spinner.stopAnimation(nil)
-        hintLabel.stringValue = "Enter URL or search · ⌘⇧Y toggle · Esc close"
 
-        // Auto-fill clipboard if it contains a YouTube URL.
-        if let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let forcedTab {
+            activeTab = forcedTab
+        } else if onCurrentChannel() != nil && channelListing == nil {
+            activeTab = .channel
+        } else if !WatchLedger.shared.continueItems(limit: 1).isEmpty {
+            activeTab = .continueTab
+        } else if !WatchLedger.shared.pinnedChannels.isEmpty {
+            activeTab = .pinned
+        } else {
+            activeTab = .channel
+        }
+
+        // Auto-fill clipboard if it contains a YouTube URL (unless explicitly opening a channel).
+        if channelToLoad == nil,
+           let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
            isYouTubeURL(clip) {
             input.stringValue = clip
-            hintLabel.stringValue = "Clipboard YouTube link detected · Press Enter to play"
         } else {
             input.stringValue = ""
         }
 
-        resizePanel(height: 82)
+        presentPanel()
+        if let (url, name) = channelToLoad {
+            loadChannel(url: url, displayName: name)
+        } else {
+            activateTab(activeTab)
+        }
+    }
+
+    private func presentPanel() {
         let scr = activeScreen().visibleFrame
-        let x = scr.midX - panel.frame.width / 2
-        let y = scr.maxY - 170
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
-        // Accessory apps (LSUIElement) can activate over Full-Screen Spaces without switching Spaces.
+        let x = scr.midX - panelWidth / 2
+        let topY = scr.maxY - 90
+        let h = panel.frame.height
+        panel.setFrame(NSRect(x: x, y: topY - h, width: panelWidth, height: h), display: true)
         panel.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -1195,128 +2394,414 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
     func hide(restoreFocus: Bool = true) {
         guard panel.isVisible else { return }
         panel.orderOut(nil)
+        ThumbLoader.shared.clear() // Free transient mq2.jpg cache immediately when HUD closes.
         if restoreFocus, let prev = previousApp,
            prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             prev.activate()
         }
     }
 
-    func setSearching(_ active: Bool, error: String? = nil) {
+    func setSearching(_ active: Bool, message: String? = nil, error: String? = nil) {
         if active {
             spinner.startAnimation(nil)
-            hintLabel.stringValue = "Searching YouTube..."
+            hintLabel.stringValue = message ?? "Loading..."
         } else {
             spinner.stopAnimation(nil)
             if let error { hintLabel.stringValue = error }
         }
     }
 
-    func showResults(_ items: [SearchResult]) {
+    func showSearchResults(_ items: [NavItem]) {
         spinner.stopAnimation(nil)
-        results = items
+        isSearchMode = true
+        searchItems = items.map { WatchLedger.shared.decorate($0) }
+        refreshVisibleList()
+    }
+
+    func showChannelListing(_ listing: ChannelListing) {
+        spinner.stopAnimation(nil)
+        isSearchMode = false
+        activeTab = .channel
+        let decorated = listing.items.map { WatchLedger.shared.decorate($0) }
+        channelListing = ChannelListing(
+            channelId: listing.channelId, channelName: listing.channelName,
+            channelURL: listing.channelURL, items: decorated
+        )
+        refreshVisibleList()
+    }
+
+    func showPinnedFeed(_ items: [NavItem]) {
+        spinner.stopAnimation(nil)
+        pinnedFeedItems = items.map { WatchLedger.shared.decorate($0) }
+        if !isSearchMode && activeTab == .pinned {
+            refreshVisibleList()
+        }
+    }
+
+    private func loadChannel(url: String, displayName: String? = nil) {
+        isSearchMode = false
+        activeTab = .channel
+        updateTabStyles()
+        rebuildSubBar()
+        setSearching(true, message: "Loading \(displayName ?? url)...")
+        onFetchChannel(url)
+    }
+
+    private func activateTab(_ tab: NavTab) {
+        isSearchMode = false
+        activeTab = tab
+        updateTabStyles()
+        switch tab {
+        case .channel:
+            if let cur = onCurrentChannel() {
+                if channelListing?.channelURL != cur.url && channelListing?.channelId != cur.id {
+                    loadChannel(url: cur.url, displayName: cur.name)
+                    return
+                }
+            }
+            refreshVisibleList()
+        case .pinned:
+            let pinned = WatchLedger.shared.pinnedChannels
+            if !pinned.isEmpty {
+                setSearching(true, message: "Refreshing \(pinned.count) pinned channel\(pinned.count == 1 ? "" : "s")...")
+                onFetchPinned(pinned)
+            }
+            refreshVisibleList()
+        case .rewatched, .continueTab:
+            spinner.stopAnimation(nil)
+            refreshVisibleList()
+        }
+    }
+
+    private func updateTabStyles() {
+        for (tab, btn) in tabButtons {
+            let on = !isSearchMode && (tab == activeTab)
+            stylePill(btn, active: on, accent: NSColor.systemRed.withAlphaComponent(0.78))
+        }
+    }
+
+    private func rebuildSubBar() {
+        for v in subBar.arrangedSubviews {
+            subBar.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        if isSearchMode {
+            let lbl = makeSubLabel("Search: \"\(lastSearchedQuery)\"")
+            let longsBtn = makePillButton(title: "Longs 20m+", action: #selector(toggleLongs), fontSize: 10.5)
+            stylePill(longsBtn, active: longsOnly)
+            let sp = NSView(); sp.setContentHuggingPriority(.init(1), for: .horizontal)
+            subBar.addArrangedSubview(lbl)
+            subBar.addArrangedSubview(sp)
+            subBar.addArrangedSubview(longsBtn)
+            return
+        }
+
+        switch activeTab {
+        case .channel:
+            if let listing = channelListing {
+                let lbl = makeSubLabel(listing.channelName)
+                subBar.addArrangedSubview(lbl)
+                let sp = NSView(); sp.setContentHuggingPriority(.init(1), for: .horizontal)
+                subBar.addArrangedSubview(sp)
+                if let cid = listing.channelId {
+                    let pinned = WatchLedger.shared.isPinned(channelId: cid)
+                    let pinBtn = makePillButton(title: pinned ? "★ Pinned" : "☆ Pin", action: #selector(togglePinCurrent), fontSize: 10.5)
+                    stylePill(pinBtn, active: pinned, accent: NSColor.systemOrange.withAlphaComponent(0.65))
+                    subBar.addArrangedSubview(pinBtn)
+                }
+                let longsBtn = makePillButton(title: "Longs 20m+", action: #selector(toggleLongs), fontSize: 10.5)
+                stylePill(longsBtn, active: longsOnly)
+                subBar.addArrangedSubview(longsBtn)
+            } else {
+                subBar.addArrangedSubview(makeSubLabel("Type @handle (e.g. @DwarkeshPatel) or press G while watching"))
+            }
+
+        case .pinned:
+            let pinned = WatchLedger.shared.pinnedChannels
+            if pinned.isEmpty {
+                subBar.addArrangedSubview(makeSubLabel("No pinned channels yet · Open any @handle and click ☆ Pin"))
+            } else {
+                for (i, ch) in pinned.prefix(4).enumerated() {
+                    let chip = makePillButton(title: String(ch.name.prefix(14)), action: #selector(pinnedChipClicked(_:)), fontSize: 10.5)
+                    chip.tag = i
+                    chip.toolTip = "Open \(ch.name) full channel list"
+                    subBar.addArrangedSubview(chip)
+                }
+                let sp = NSView(); sp.setContentHuggingPriority(.init(1), for: .horizontal)
+                subBar.addArrangedSubview(sp)
+                let shortsBtn = makePillButton(title: hideShortsInPinned ? "No Shorts" : "All + Shorts", action: #selector(toggleHideShorts), fontSize: 10.5)
+                stylePill(shortsBtn, active: hideShortsInPinned)
+                subBar.addArrangedSubview(shortsBtn)
+                let refBtn = makePillButton(title: "↻", action: #selector(refreshPinnedTap), fontSize: 11)
+                refBtn.toolTip = "Refresh Pinned RSS"
+                subBar.addArrangedSubview(refBtn)
+            }
+
+        case .rewatched:
+            let longsBtn = makePillButton(title: "Longs 20m+", action: #selector(toggleLongs), fontSize: 10.5)
+            stylePill(longsBtn, active: longsOnly)
+            let importBtn = makePillButton(title: "Import Takeout…", action: #selector(importTakeoutTap), fontSize: 10.5)
+            importBtn.toolTip = "Import Google Takeout watch-history.json for multi-year rewatch rankings"
+            let sp = NSView(); sp.setContentHuggingPriority(.init(1), for: .horizontal)
+            subBar.addArrangedSubview(makeSubLabel("Ranked by Spaced Returns & Replay Depth"))
+            subBar.addArrangedSubview(sp)
+            subBar.addArrangedSubview(longsBtn)
+            subBar.addArrangedSubview(importBtn)
+
+        case .continueTab:
+            subBar.addArrangedSubview(makeSubLabel("Unfinished videos · Click or press Enter to resume"))
+        }
+    }
+
+    private func makeSubLabel(_ text: String) -> NSTextField {
+        let tf = NSTextField(labelWithString: text)
+        tf.textColor = NSColor.white.withAlphaComponent(0.75)
+        tf.font = .systemFont(ofSize: 11, weight: .medium)
+        tf.lineBreakMode = .byTruncatingTail
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return tf
+    }
+
+    private func refreshVisibleList() {
+        updateTabStyles()
+        rebuildSubBar()
+
+        let raw: [NavItem]
+        if isSearchMode {
+            raw = longsOnly ? searchItems.filter { ($0.duration ?? 0) >= 1200 } : searchItems
+        } else {
+            switch activeTab {
+            case .channel:
+                let list = channelListing?.items ?? []
+                raw = longsOnly ? list.filter { ($0.duration ?? 0) >= 1200 } : list
+            case .pinned:
+                raw = hideShortsInPinned ? pinnedFeedItems.filter { !$0.isShort } : pinnedFeedItems
+            case .rewatched:
+                raw = WatchLedger.shared.rewatchedItems(longsOnly: longsOnly)
+            case .continueTab:
+                raw = WatchLedger.shared.continueItems()
+            }
+        }
+
+        visibleItems = raw
         table.reloadData()
-        if items.isEmpty {
+
+        if visibleItems.isEmpty {
             scroll.isHidden = true
-            hintLabel.stringValue = "No results found"
-            resizePanel(height: 82)
+            let clipText = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isYouTubeURL(clipText) {
+                hintLabel.stringValue = parseChannelInput(clipText) != nil
+                    ? "Clipboard channel link detected · Press Enter to browse"
+                    : "Clipboard YouTube link detected · Press Enter to play"
+            } else if isSearchMode {
+                hintLabel.stringValue = "No matching results"
+            } else {
+                switch activeTab {
+                case .channel: hintLabel.stringValue = "Type @handle or channel URL above · ⌘1–4 switch tabs · Esc close"
+                case .pinned: hintLabel.stringValue = WatchLedger.shared.pinnedChannels.isEmpty
+                    ? "Pin your favorite podcast channels for an instant RSS feed"
+                    : "No non-Short videos in recent RSS · Toggle 'No Shorts' or click a channel chip"
+                case .rewatched: hintLabel.stringValue = "No rewatches recorded yet · Watch in NanoYT or click Import Takeout…"
+                case .continueTab: hintLabel.stringValue = "No unfinished videos yet · Play a podcast to track resume position"
+                }
+            }
+            resizePanel(height: headerHeight)
         } else {
             scroll.isHidden = false
-            hintLabel.stringValue = "↑/↓ select · Enter play · Esc close"
+            let n = visibleItems.count
+            hintLabel.stringValue = "\(n) video\(n == 1 ? "" : "s") · ↑/↓ select · Enter play · ⌘Enter channel · ⌘1–4 tabs"
             table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            resizePanel(height: 86 + CGFloat(items.count) * 46)
+            table.scrollRowToVisible(0)
+            let rowsHeight = min(392, CGFloat(visibleItems.count) * (rowHeight + 2))
+            resizePanel(height: headerHeight + rowsHeight + 12)
         }
     }
 
     private func resizePanel(height: CGFloat) {
         var f = panel.frame
         let top = f.maxY
+        f.size.width = panelWidth
         f.size.height = height
         f.origin.y = top - height
         panel.setFrame(f, display: true)
     }
 
-    private func submitCurrent() {
+    private func submitCurrent(openChannelInstead: Bool = false) {
         let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+
+        if openChannelInstead {
+            let row = table.selectedRow
+            if row >= 0 && row < visibleItems.count {
+                let pick = visibleItems[row]
+                if let curl = pick.channelURL ?? pick.channelId.map({ "https://www.youtube.com/channel/\($0)/videos" }) {
+                    loadChannel(url: curl, displayName: pick.channel)
+                    return
+                }
+            }
+        }
+
+        if let chURL = parseChannelInput(text) {
+            input.stringValue = ""
+            loadChannel(url: chURL, displayName: text)
+            return
+        }
         if isYouTubeURL(text) {
             hide()
-            onSelectURL(text)
-        } else if !results.isEmpty && table.selectedRow >= 0 && table.selectedRow < results.count && text == lastSearchedQuery {
-            let pick = results[table.selectedRow]
-            hide()
-            onSelectURL(pick.url)
-        } else {
+            onSelectURL(text, nil)
+            return
+        }
+        if !text.isEmpty && (!isSearchMode || text != lastSearchedQuery) {
             lastSearchedQuery = text
-            setSearching(true)
+            setSearching(true, message: "Searching YouTube...")
             onSearch(text)
+            return
+        }
+        let row = table.selectedRow
+        if row >= 0 && row < visibleItems.count {
+            let pick = visibleItems[row]
+            hide()
+            onSelectURL(pick.url, pick.resumeSeconds)
         }
     }
 
-    private var lastSearchedQuery = ""
-
     private func handleKey(_ event: NSEvent) -> Bool {
         if event.keyCode == 53 { hide(); return true } // Esc
+        if event.modifierFlags.contains(.command) {
+            switch event.charactersIgnoringModifiers {
+            case "1": activateTab(.channel); return true
+            case "2": activateTab(.pinned); return true
+            case "3": activateTab(.rewatched); return true
+            case "4": activateTab(.continueTab); return true
+            default:
+                if event.keyCode == 36 || event.keyCode == 76 { // ⌘Enter -> browse selected item's channel
+                    submitCurrent(openChannelInstead: true)
+                    return true
+                }
+            }
+        }
         return false
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-            submitCurrent()
+            let cmd = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
+            submitCurrent(openChannelInstead: cmd)
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             hide()
             return true
         }
-        if commandSelector == #selector(NSResponder.moveDown(_:)), !results.isEmpty {
-            let next = min(results.count - 1, max(0, table.selectedRow + 1))
+        if commandSelector == #selector(NSResponder.moveDown(_:)), !visibleItems.isEmpty {
+            let next = min(visibleItems.count - 1, max(0, table.selectedRow + 1))
             table.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+            table.scrollRowToVisible(next)
             return true
         }
-        if commandSelector == #selector(NSResponder.moveUp(_:)), !results.isEmpty {
+        if commandSelector == #selector(NSResponder.moveUp(_:)), !visibleItems.isEmpty {
             let prev = max(0, table.selectedRow - 1)
             table.selectRowIndexes(IndexSet(integer: prev), byExtendingSelection: false)
+            table.scrollRowToVisible(prev)
             return true
         }
         return false
     }
 
-    @objc private func rowClicked() {
-        let row = table.clickedRow
-        guard row >= 0 && row < results.count else { return }
-        let pick = results[row]
-        hide()
-        onSelectURL(pick.url)
+    @objc private func tabClicked(_ sender: NSButton) {
+        if let tab = NavTab(rawValue: sender.tag) {
+            activateTab(tab)
+        }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { results.count }
+    @objc private func toggleLongs() {
+        longsOnly.toggle()
+        refreshVisibleList()
+    }
+
+    @objc private func toggleHideShorts() {
+        hideShortsInPinned.toggle()
+        refreshVisibleList()
+    }
+
+    @objc private func refreshPinnedTap() {
+        let pinned = WatchLedger.shared.pinnedChannels
+        guard !pinned.isEmpty else { return }
+        setSearching(true, message: "Refreshing \(pinned.count) pinned channels...")
+        onFetchPinned(pinned)
+    }
+
+    @objc private func togglePinCurrent() {
+        guard let listing = channelListing, let cid = listing.channelId else { return }
+        _ = WatchLedger.shared.togglePin(PinnedChannel(id: cid, name: listing.channelName, url: listing.channelURL))
+        rebuildSubBar()
+    }
+
+    @objc private func pinnedChipClicked(_ sender: NSButton) {
+        let pinned = WatchLedger.shared.pinnedChannels
+        guard sender.tag >= 0 && sender.tag < pinned.count else { return }
+        let ch = pinned[sender.tag]
+        loadChannel(url: ch.url, displayName: ch.name)
+    }
+
+    @objc private func importTakeoutTap() {
+        isShowingOpenPanel = true
+        let open = NSOpenPanel()
+        open.title = "Import Google Takeout YouTube Watch History"
+        open.message = "Select watch-history.json from Google Takeout (YouTube → History → JSON)."
+        open.allowedContentTypes = [.json]
+        open.canChooseFiles = true
+        open.canChooseDirectories = false
+        open.allowsMultipleSelection = false
+        let resp = open.runModal()
+        isShowingOpenPanel = false
+        panel.makeKeyAndOrderFront(nil)
+        guard resp == .OK, let url = open.url else { return }
+        setSearching(true, message: "Importing Takeout history...")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let stats = try WatchLedger.shared.importTakeout(from: url)
+                DispatchQueue.main.async {
+                    self?.spinner.stopAnimation(nil)
+                    self?.refreshVisibleList()
+                    self?.hintLabel.stringValue = "Imported \(stats.events) events across \(stats.videos) videos (\(stats.rewatched) rewatched)"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.setSearching(false, error: "Import failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    @objc private func rowClicked() {
+        let row = table.clickedRow
+        guard row >= 0 && row < visibleItems.count else { return }
+        let pick = visibleItems[row]
+        if NSApp.currentEvent?.modifierFlags.contains(.command) == true,
+           let curl = pick.channelURL ?? pick.channelId.map({ "https://www.youtube.com/channel/\($0)/videos" }) {
+            loadChannel(url: curl, displayName: pick.channel)
+            return
+        }
+        hide()
+        onSelectURL(pick.url, pick.resumeSeconds)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { visibleItems.count }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        NavRowView()
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let item = results[row]
-        let cell = NSView()
-        let title = NSTextField(labelWithString: item.title)
-        title.textColor = .white
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        title.lineBreakMode = .byTruncatingTail
-
-        let dur = item.duration.map(formatTime) ?? "LIVE"
-        let sub = NSTextField(labelWithString: "\(item.channel)  ·  \(dur)")
-        sub.textColor = NSColor.white.withAlphaComponent(0.65)
-        sub.font = .systemFont(ofSize: 11)
-        sub.lineBreakMode = .byTruncatingTail
-
-        let stack = NSStackView(views: [title, sub])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 2
-        stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
-            stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-        ])
+        guard row >= 0 && row < visibleItems.count else { return nil }
+        let id = NSUserInterfaceItemIdentifier("NavRowCell")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NavRowCellView) ?? {
+            let v = NavRowCellView()
+            v.identifier = id
+            return v
+        }()
+        cell.configure(item: visibleItems[row], tab: isSearchMode ? nil : activeTab, isSearch: isSearchMode)
         return cell
     }
 }
@@ -1338,10 +2823,12 @@ final class PlayerController {
     private var timeControlObs: NSKeyValueObservation?
     private let debugEnabled = ProcessInfo.processInfo.environment["NANOYT_DEBUG"] == "1"
 
+    private static let speedDefaultsKey = "nanoyt.speed"
+    private static let volumeDefaultsKey = "nanoyt.volume"
+
     private var track: TrackInfo?
-    private var quality: Quality = .p720
     private var mode: PlaybackMode = .video
-    private let speeds: [Float] = [1.0, 1.25, 1.5, 2.0]
+    private let speeds: [Float] = [1.0, 2.0]
     private var speedIndex = 0
     private var savedVideoFrame: NSRect?
     private var isPlayingDesired = false
@@ -1350,9 +2837,26 @@ final class PlayerController {
     private var captionsLoadedForURL: String?
     private var captionCues: [CaptionCue] = []
     private var captionBanner: String?
+    var onBrowseChannel: () -> Void = {}
+
+    func currentChannelInfo() -> (id: String?, name: String, url: String)? {
+        guard let t = track else { return nil }
+        guard let curl = t.channelURL ?? t.channelId.map({ "https://www.youtube.com/channel/\($0)/videos" }) else { return nil }
+        return (t.channelId, t.channel, curl)
+    }
 
     init(hlsBridge: HLSBridge) {
         self.hlsBridge = hlsBridge
+        let savedSpeed = UserDefaults.standard.float(forKey: Self.speedDefaultsKey)
+        if let idx = speeds.firstIndex(of: savedSpeed) {
+            speedIndex = idx
+        } else if savedSpeed > 1.5 {
+            speedIndex = speeds.count - 1
+        }
+        if UserDefaults.standard.object(forKey: Self.volumeDefaultsKey) != nil {
+            let savedVol = UserDefaults.standard.float(forKey: Self.volumeDefaultsKey)
+            player.volume = min(1, max(0, savedVol))
+        }
         let scr = activeScreen().visibleFrame
         let initRect = NSRect(x: scr.maxX - 500, y: scr.minY + 24, width: 480, height: 270)
         panel = FloatingPanel(
@@ -1412,10 +2916,10 @@ final class PlayerController {
         videoView.onPrevChapter = { [weak self] in self?.stepChapter(-1) }
         videoView.onNextChapter = { [weak self] in self?.stepChapter(1) }
         videoView.onCycleSpeed = { [weak self] in self?.cycleSpeed() }
-        videoView.onToggleQuality = { [weak self] in self?.toggleQuality() }
         videoView.onToggleCaptions = { [weak self] in self?.toggleCaptions() }
         videoView.onToggleMute = { [weak self] in self?.toggleMute() }
         videoView.onVolumeChange = { [weak self] v in self?.setVolume(v) }
+        videoView.onBrowseChannel = { [weak self] in self?.onBrowseChannel() }
         videoView.onToggleAudioOnly = { [weak self] in self?.toggleAudioOnly() }
         videoView.onClose = { [weak self] in self?.stopAndClose() }
 
@@ -1441,6 +2945,8 @@ final class PlayerController {
                 if ch == "m" { self.toggleMute(); return true }
                 if ch == "a" { self.toggleAudioOnly(); return true }
                 if ch == "c" { self.toggleCaptions(); return true }
+                if ch == "s" { self.cycleSpeed(); return true }
+                if ch == "g" { self.onBrowseChannel(); return true }
                 if ch == "[" { self.stepChapter(-1); return true }
                 if ch == "]" { self.stepChapter(1); return true }
                 return false
@@ -1488,8 +2994,20 @@ final class PlayerController {
     private func startTimeObserver() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         var ticks = 0
+        var lastWall = Date().timeIntervalSince1970
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             guard let self else { return }
+            let nowWall = Date().timeIntervalSince1970
+            let dt = max(0, min(2.0, nowWall - lastWall))
+            lastWall = nowWall
+            let curT = self.player.currentTime().seconds
+            if self.track != nil && curT.isFinite {
+                WatchLedger.shared.tickPlayback(
+                    position: curT, duration: self.currentDuration(),
+                    speed: self.speeds[self.speedIndex],
+                    playing: self.player.rate > 0, dt: dt
+                )
+            }
             self.refreshUI()
             ticks += 1
             if self.debugEnabled && ticks % 8 == 0 {
@@ -1498,16 +3016,16 @@ final class PlayerController {
                 let f = self.panel.frame
                 let chCount = self.track?.chapters.count ?? 0
                 let cueText = self.activeCaption(at: t.isFinite ? t : 0)?.replacingOccurrences(of: "\n", with: " ") ?? ""
-                self.debugLog(String(format: "tick t=%.1fs rate=%.2fx mode=%@ q=%@ video=%dx%d panel=%dx%d@(%d,%d) vol=%.2f ch=%d cues=%d cc=\"%@\"",
-                    t.isFinite ? t : 0, self.player.rate, "\(self.mode)", self.quality.rawValue,
+                self.debugLog(String(format: "tick t=%.1fs rate=%.2fx mode=%@ video=%dx%d panel=%dx%d@(%d,%d) vol=%.2f ch=%d cues=%d cc=\"%@\"",
+                    t.isFinite ? t : 0, self.player.rate, "\(self.mode)",
                     Int(sz.width), Int(sz.height), Int(f.width), Int(f.height), Int(f.origin.x), Int(f.origin.y),
                     self.player.volume, chCount, self.captionCues.count, String(cueText.prefix(40))))
             }
         }
     }
 
-    func open(url: String, preferredQuality: Quality = .p720, audioOnly: Bool = false, enableCC: Bool = false) {
-        quality = preferredQuality
+    func open(url: String, audioOnly: Bool = false, enableCC: Bool = false, resumeAt: Double? = nil) {
+        WatchLedger.shared.flushSession(endSession: true)
         if audioOnly && mode != .audioPill { setMode(.audioPill) }
         if !audioOnly && mode != .video { setMode(.video) }
 
@@ -1538,12 +3056,11 @@ final class PlayerController {
                     self.videoView.setLoading(false, message: err.localizedDescription)
                 case .success(let info):
                     self.track = info
-                    if self.quality == .p1080 && !info.hasDistinct1080 {
-                        self.quality = .p720
-                    }
+                    let startPos = resumeAt ?? WatchLedger.shared.savedResumePosition(for: info.videoId) ?? 0
+                    WatchLedger.shared.beginSession(track: info, startPosition: startPos)
                     self.videoView.setChapters(info.chapters, duration: info.duration)
-                    self.videoView.setLoading(true, message: "Buffering...")
-                    self.loadCurrentStream(seekTo: 0, autoPlay: true)
+                    self.videoView.setLoading(true, message: startPos > 10 ? "Resuming at \(formatTime(startPos))..." : "Buffering...")
+                    self.loadCurrentStream(seekTo: startPos, autoPlay: true)
                     if self.captionsEnabled { self.ensureCaptionsLoaded() }
                 }
             }
@@ -1557,10 +3074,9 @@ final class PlayerController {
                 return URL(string: s)
             }
         }
-        let chosenVideo = (quality == .p1080 ? (track.hls1080 ?? track.hls720) : (track.hls720 ?? track.hls1080))
-        if let v = chosenVideo {
+        if let v = track.hlsVideo {
             if v.isMuxed { return URL(string: v.url) }
-            // Put selected quality first plus a lower-bitrate ABR fallback so throttled CDNs still start fast.
+            // Put best stream up to 1080p first plus a 480p ABR fallback so throttled CDNs still start fast.
             let variants = [v, track.hlsLow].compactMap { $0 }
             if let audio = track.hlsAudioURL, let local = hlsBridge.register(variants: variants, audioURL: audio) {
                 return local
@@ -1568,6 +3084,11 @@ final class PlayerController {
         }
         if let fb = track.fallbackMP4URL { return URL(string: fb) }
         return nil
+    }
+
+    private func desiredBufferDuration() -> TimeInterval {
+        let rate = Double(speeds[speedIndex])
+        return (mode == .audioPill) ? max(2.0, rate * 1.5) : max(2.5, rate * 2.0)
     }
 
     private func debugLog(_ msg: String) {
@@ -1590,12 +3111,14 @@ final class PlayerController {
             return
         }
         hasLoadedVideoStream = (mode == .video)
-        debugLog("load mode=\(mode) quality=\(quality.rawValue) fallback=\(usingFallback) url=\(url.absoluteString.prefix(80))")
+        debugLog("load mode=\(mode) fallback=\(usingFallback) url=\(url.absoluteString.prefix(80))")
         let opts: [String: Any] = track.headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": track.headers]
         let asset = AVURLAsset(url: url, options: opts)
         let item = AVPlayerItem(asset: asset)
-        // Keep forward buffer lean so startup is snappy and RSS stays low on 8 GB Macs.
-        item.preferredForwardBufferDuration = (mode == .audioPill) ? 2.0 : 2.5
+        // Use timeDomain pitch preservation (supports up to 32x, crisp for voice) and scale buffer with speed.
+        item.audioTimePitchAlgorithm = .timeDomain
+        item.startsOnFirstEligibleVariant = true
+        item.preferredForwardBufferDuration = desiredBufferDuration()
 
         statusObs?.invalidate()
         statusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
@@ -1647,6 +3170,7 @@ final class PlayerController {
     func pause() {
         isPlayingDesired = false
         player.pause()
+        WatchLedger.shared.flushSession(endSession: false)
         updateNowPlaying()
         refreshUI()
     }
@@ -1662,8 +3186,12 @@ final class PlayerController {
     }
 
     func seek(to seconds: Double) {
+        let cur = player.currentTime().seconds
         let dur = currentDuration()
         let clamped = dur > 0 ? min(dur, max(0, seconds)) : max(0, seconds)
+        if cur.isFinite && clamped < (cur - 3.0) {
+            WatchLedger.shared.recordRewind()
+        }
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)) { [weak self] _ in
             DispatchQueue.main.async {
                 self?.updateNowPlaying()
@@ -1672,8 +3200,10 @@ final class PlayerController {
         }
     }
 
-    func setSpeed(_ target: Float) {
+    func setSpeed(_ target: Float, persist: Bool = true) {
         if let idx = speeds.firstIndex(of: target) { speedIndex = idx }
+        if persist { UserDefaults.standard.set(speeds[speedIndex], forKey: Self.speedDefaultsKey) }
+        player.currentItem?.preferredForwardBufferDuration = desiredBufferDuration()
         player.defaultRate = speeds[speedIndex]
         if player.rate > 0 || isPlayingDesired { player.rate = speeds[speedIndex] }
         updateNowPlaying()
@@ -1682,20 +3212,14 @@ final class PlayerController {
 
     func cycleSpeed() {
         speedIndex = (speedIndex + 1) % speeds.count
+        UserDefaults.standard.set(speeds[speedIndex], forKey: Self.speedDefaultsKey)
+        player.currentItem?.preferredForwardBufferDuration = desiredBufferDuration()
         player.defaultRate = speeds[speedIndex]
         if player.rate > 0 || isPlayingDesired {
             player.rate = speeds[speedIndex]
         }
         updateNowPlaying()
         refreshUI()
-    }
-
-    func toggleQuality() {
-        guard let track, track.hasDistinct1080 else { return }
-        let pos = player.currentTime().seconds
-        let wasPlaying = player.rate > 0
-        quality = (quality == .p720) ? .p1080 : .p720
-        loadCurrentStream(seekTo: pos.isFinite ? pos : 0, autoPlay: wasPlaying)
     }
 
     func toggleMute() {
@@ -1706,6 +3230,7 @@ final class PlayerController {
     func setVolume(_ v: Float) {
         let clamped = min(1, max(0, v))
         player.volume = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.volumeDefaultsKey)
         if clamped > 0.001 && player.isMuted { player.isMuted = false }
         refreshUI()
     }
@@ -1861,6 +3386,7 @@ final class PlayerController {
     }
 
     func stopAndClose() {
+        WatchLedger.shared.flushSession(endSession: true)
         extractor.cancelActive()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1904,8 +3430,7 @@ final class PlayerController {
             }
             videoView.update(
                 title: title, chapterText: chapterText, elapsed: elapsed, duration: dur,
-                playing: playing, speed: speed, quality: quality,
-                canToggle1080: track?.hasDistinct1080 ?? false,
+                playing: playing, speed: speed,
                 ccOn: captionsEnabled, ccLoading: captionsLoading,
                 muted: player.isMuted, volume: player.volume
             )
@@ -1941,22 +3466,42 @@ private func registerGlobalHotKey(onTrigger: @escaping () -> Void) {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let hlsBridge = HLSBridge()
-    private let searchExtractor = Extractor()
+    private let navExtractor = Extractor()
     private var playerCtrl: PlayerController!
     private lazy var launcher: LauncherController = {
         let l = LauncherController()
-        l.onSelectURL = { [weak self] url in
-            self?.playerCtrl.open(url: url)
+        l.onSelectURL = { [weak self] url, resumeAt in
+            self?.playerCtrl.open(url: url, resumeAt: resumeAt)
         }
         l.onSearch = { [weak self] query in
-            self?.searchExtractor.search(query: query) { res in
+            self?.navExtractor.search(query: query) { res in
                 DispatchQueue.main.async {
                     switch res {
-                    case .success(let items): self?.launcher.showResults(items)
+                    case .success(let items): self?.launcher.showSearchResults(items)
                     case .failure(let err): self?.launcher.setSearching(false, error: err.localizedDescription)
                     }
                 }
             }
+        }
+        l.onFetchChannel = { [weak self] url in
+            self?.navExtractor.fetchChannel(url: url, limit: 30) { res in
+                DispatchQueue.main.async {
+                    switch res {
+                    case .success(let listing): self?.launcher.showChannelListing(listing)
+                    case .failure(let err): self?.launcher.setSearching(false, error: err.localizedDescription)
+                    }
+                }
+            }
+        }
+        l.onFetchPinned = { [weak self] channels in
+            self?.navExtractor.fetchPinnedRSS(channels: channels) { items in
+                DispatchQueue.main.async {
+                    self?.launcher.showPinnedFeed(items)
+                }
+            }
+        }
+        l.onCurrentChannel = { [weak self] in
+            self?.playerCtrl.currentChannelInfo()
         }
         return l
     }()
@@ -1964,11 +3509,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         hlsBridge.start()
         playerCtrl = PlayerController(hlsBridge: hlsBridge)
+        playerCtrl.onBrowseChannel = { [weak self] in
+            guard let self else { return }
+            if let ch = self.playerCtrl.currentChannelInfo() {
+                self.launcher.openToChannel(url: ch.url, name: ch.name)
+            } else {
+                self.launcher.show(forcedTab: .channel)
+            }
+        }
 
         setupMenuBar()
         registerGlobalHotKey { [weak self] in self?.launcher.toggle() }
 
-        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1.5] [--corner 1..4] [--cookies chrome]
+        // Optional CLI launch flags: --play <url> [--1080p] [--audio] [--cc] [--mute] [--speed 1|2] [--corner 1..4] [--cookies chrome]
         let args = CommandLine.arguments
         if let ck = args.firstIndex(of: "--cookies"), ck + 1 < args.count,
            let browser = CookieBrowser(rawValue: args[ck + 1].lowercased()) {
@@ -1976,19 +3529,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let idx = args.firstIndex(of: "--play"), idx + 1 < args.count {
             let url = args[idx + 1]
-            let q: Quality = args.contains("--1080p") ? .p1080 : .p720
+            // --1080p kept as a silent no-op for backward compatibility (1080p is always the target).
             let audio = args.contains("--audio")
             let cc = args.contains("--cc")
             if args.contains("--mute") { playerCtrl.toggleMute() }
             if let si = args.firstIndex(of: "--speed"), si + 1 < args.count, let sp = Float(args[si + 1]) {
-                playerCtrl.setSpeed(sp)
+                playerCtrl.setSpeed(sp, persist: false)
             }
             if let ci = args.firstIndex(of: "--corner"), ci + 1 < args.count,
                let raw = Int(args[ci + 1]), let corner = Corner(rawValue: raw) {
                 playerCtrl.snap(to: corner)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.playerCtrl.open(url: url, preferredQuality: q, audioOnly: audio, enableCC: cc)
+                self?.playerCtrl.open(url: url, audioOnly: audio, enableCC: cc)
             }
         }
     }
@@ -2008,7 +3561,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let menu = NSMenu()
-            menu.addItem(withTitle: "Open Launcher (⌘⇧Y)", action: #selector(openLauncher), keyEquivalent: "")
+            menu.addItem(withTitle: "Open Navigator (⌘⇧Y)", action: #selector(openLauncher), keyEquivalent: "")
+            if let ch = playerCtrl.currentChannelInfo() {
+                menu.addItem(withTitle: "Browse \(ch.name) (G)", action: #selector(browseCurrentChannel), keyEquivalent: "")
+            }
             menu.addItem(withTitle: "Play / Pause", action: #selector(togglePlay), keyEquivalent: "")
             menu.addItem(withTitle: "Toggle Audio-Only Pill", action: #selector(toggleAudio), keyEquivalent: "")
             menu.addItem(.separator())
@@ -2042,8 +3598,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openLauncher() { launcher.toggle() }
+    @objc private func browseCurrentChannel() {
+        if let ch = playerCtrl.currentChannelInfo() {
+            launcher.openToChannel(url: ch.url, name: ch.name)
+        } else {
+            launcher.show(forcedTab: .channel)
+        }
+    }
     @objc private func togglePlay() { playerCtrl.togglePlayPause() }
     @objc private func toggleAudio() { playerCtrl.toggleAudioOnly() }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        WatchLedger.shared.flushSession(endSession: true)
+    }
 }
 
 let app = NSApplication.shared
