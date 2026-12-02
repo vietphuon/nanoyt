@@ -109,7 +109,7 @@ Supported flags: `--play <url>`, `--audio`, `--cc`, `--mute`, `--speed <1|2>`, `
 | `[` / `]` | Focused player | Previous / Next YouTube chapter |
 | `G` | Focused player | Browse the current video's channel in the Navigator HUD |
 | `S` | Focused player | Toggle playback speed (`1x` / `2x`) |
-| `C` | Focused player | Toggle English Subtitles (`CC`) |
+| `C` | Focused player | Toggle Subtitles (`CC`, auto-matched to video's spoken language, remembered across videos) |
 | `↑` / `↓` | Focused player | Volume `+10%` / `-10%` |
 | `1` `2` `3` `4` | Focused player | Snap to Top-Left / Top-Right / Bottom-Left / Bottom-Right |
 | `A` | Focused player | Toggle Video ↔ Audio-only pill (`280×48`) |
@@ -123,7 +123,7 @@ Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you 
 
 - **`WatchLedger` & `ThumbLoader`** — Local-first JSON watch ledger (`~/Library/Application Support/NanoYT/ledger.json`, `pinned.json`, and append-only `events.jsonl`) tracking resume positions, speed-invariant replay ratios, micro-rewinds, spaced returns (`>= 7d` apart), and optional one-click Google Takeout (`watch-history.json`) imports. `ThumbLoader` fetches YouTube's built-in 50% midpoint frame (`mq2.jpg`, ~6 KB, HackerTube-style anti-clickbait) into a bounded cache that clears whenever the HUD closes.
 - **`HLSBridge`** — Minimal loopback `NWListener` on an ephemeral `127.0.0.1` port serving a 6-line master `.m3u8` that pairs `yt-dlp`'s best H.264 HLS video variant up to `1080p` (with a silent `480p` ABR fallback) with the original-language AAC HLS audio track (`234-*`). Falls back to progressive MP4 if HLS is unavailable.
-- **`Extractor`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection, fetches scrollable channel `/videos` lists (`--flat-playlist`) and search results, polls pinned channels in parallel via YouTube RSS (~0.35s, with Shorts detection), and fetches English WebVTT subtitles on demand when `CC` is enabled.
+- **`Extractor` & `CaptionCache`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection, fetches scrollable channel `/videos` lists (`--flat-playlist`) and search results, polls pinned channels in parallel via YouTube RSS (~0.35s, with Shorts detection), and fetches spoken-language `json3` captions directly via YouTube's Innertube `ANDROID` API (avoiding `web`/`tv` 429 rate limits) with a 10 MB local disk cache and single-track `yt-dlp` fallback.
 - **`FloatingPanel`, `PlayerView`, `AudioPillView`** — Non-activating `16:9` aspect-locked `NSPanel` with hover controls (browse-channel button, chapter ticks, `±10s`, `CC`, `1x`/`2x` speed, hover-reveal vertical volume slider) and a `280×48` audio-only pill that detaches `AVPlayerLayer` and switches to the audio-only HLS stream.
 - **`LauncherController`** — `.statusBar`-level scrollable 4-tab Navigator HUD (`Channel`, `Pinned`, `Rewatched`, `Continue`) with `Longs 20m+` and `No Shorts` filters, `@handle` browsing, auto-resume, and focus restoration on dismiss.
 - **`PlayerController` & `AppDelegate`** — Wires `AVPlayer`, `WatchLedger`, `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` (hardware `F8` and AirPods controls), global Carbon `⌘⇧Y` hotkey, and the menu-bar icon.
@@ -134,7 +134,7 @@ Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you 
 
 `nanoyt` is intentionally small and opinionated:
 - **No browser chrome:** No YouTube home feed, recommendations, comments, playlists, or account login. Paste a URL or search, watch, close.
-- **English captions only:** On-demand `CC` targets `en,en-US,en-orig` WebVTT captions.
+- **Spoken-language captions:** On-demand `CC` auto-matches the video's spoken language (preferring manual over auto-generated, e.g., English or Vietnamese) and caches cues locally under `~/Library/Caches/NanoYT/captions/`.
 - **VPN / shared IPs:** YouTube may ask you to sign in ("confirm you're not a bot") on VPNs or Cloudflare WARP. Right-click the menu-bar icon → **Browser Cookies** (`Chrome`, `Safari`, `Brave`, `Arc`, `Firefox`) to pass `--cookies-from-browser` to `yt-dlp`.
 - **Depends on `yt-dlp`:** When YouTube changes stream signatures, run `brew upgrade yt-dlp`.
 
