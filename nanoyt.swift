@@ -61,7 +61,7 @@ struct Chapter {
     let title: String
 }
 
-struct CaptionCue {
+struct CaptionCue: Codable {
     let start: Double
     let end: Double
     let text: String
@@ -337,6 +337,65 @@ final class ThumbLoader {
         inFlight.removeAll()
         lock.unlock()
         cache.removeAllObjects()
+    }
+}
+
+// MARK: - Local Disk Caption Cache (Zero-Network Replays, ~10 MB LRU Cap)
+
+final class CaptionCache {
+    static let shared = CaptionCache()
+    private let dir: URL
+    private let maxBytes = 10 * 1024 * 1024
+
+    private init() {
+        if let env = ProcessInfo.processInfo.environment["NANOYT_DATA_DIR"], !env.isEmpty {
+            dir = URL(fileURLWithPath: env).appendingPathComponent("captions", isDirectory: true)
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            dir = caches.appendingPathComponent("NanoYT/captions", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    private func fileURL(for videoId: String) -> URL {
+        dir.appendingPathComponent("\(videoId).json")
+    }
+
+    func load(videoId: String) -> [CaptionCue]? {
+        guard videoId.count == 11 else { return nil }
+        let u = fileURL(for: videoId)
+        guard let data = try? Data(contentsOf: u),
+              let cues = try? JSONDecoder().decode([CaptionCue].self, from: data),
+              !cues.isEmpty else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: u.path)
+        return cues
+    }
+
+    func save(videoId: String, cues: [CaptionCue]) {
+        guard videoId.count == 11, !cues.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(cues) {
+            try? data.write(to: fileURL(for: videoId), options: .atomic)
+            pruneIfNeeded()
+        }
+    }
+
+    private func pruneIfNeeded() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
+        ) else { return }
+        var entries: [(url: URL, size: Int, mtime: Date)] = files.compactMap { u in
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            return (u, vals?.fileSize ?? 0, vals?.contentModificationDate ?? .distantPast)
+        }
+        var total = entries.reduce(0) { $0 + $1.size }
+        guard total > maxBytes else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        for e in entries {
+            try? fm.removeItem(at: e.url)
+            total -= e.size
+            if total <= (maxBytes * 3 / 4) { break }
+        }
     }
 }
 
@@ -843,7 +902,200 @@ final class Extractor {
         }
     }
 
-    func fetchCaptions(url: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
+    func fetchCaptions(url: String, videoId: String? = nil, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
+        let vid = (videoId?.count == 11 ? videoId : nil) ?? extractYouTubeVideoID(from: url)
+
+        // 1. Instant local disk cache hit (0 ms, zero network requests).
+        if let vid, let cached = CaptionCache.shared.load(videoId: vid) {
+            completion(.success(cached))
+            return
+        }
+
+        // 2. Primary: Direct Innertube ANDROID player API -> single json3 track (~1.3s, zero yt-dlp, avoids web/tv 429s).
+        if let vid {
+            fetchCaptionsInnertube(videoId: vid) { [weak self] res in
+                switch res {
+                case .success(let cues) where !cues.isEmpty:
+                    CaptionCache.shared.save(videoId: vid, cues: cues)
+                    completion(.success(cues))
+                default:
+                    // 3. Fallback: single-track yt-dlp (handles cookie/age-gated videos if Innertube fails).
+                    self?.fetchCaptionsYTDLP(url: url, videoId: vid, completion: completion)
+                }
+            }
+            return
+        }
+
+        fetchCaptionsYTDLP(url: url, videoId: nil, completion: completion)
+    }
+
+    private func fetchCaptionsInnertube(videoId: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
+        guard let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
+            completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption URL"])))
+            return
+        }
+        let bodyObj: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "hl": "en"
+                ]
+            ],
+            "videoId": videoId
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+            completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Caption request encode failed"])))
+            return
+        }
+
+        let ua = "com.google.android.youtube/20.10.38"
+        var req = URLRequest(url: playerURL)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        let session = URLSession(configuration: cfg)
+
+        session.dataTask(with: req) { data, resp, err in
+            if let err {
+                session.finishTasksAndInvalidate()
+                completion(.failure(err))
+                return
+            }
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let captions = root["captions"] as? [String: Any],
+                  let ren = captions["playerCaptionsTracklistRenderer"] as? [String: Any],
+                  let tracks = ren["captionTracks"] as? [[String: Any]],
+                  !tracks.isEmpty else {
+                session.finishTasksAndInvalidate()
+                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
+                return
+            }
+
+            guard let picked = Self.pickSpokenCaptionTrack(renderer: ren, tracks: tracks),
+                  var baseURL = picked["baseUrl"] as? String else {
+                session.finishTasksAndInvalidate()
+                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
+                return
+            }
+
+            if baseURL.contains("fmt=srv3") {
+                baseURL = baseURL.replacingOccurrences(of: "fmt=srv3", with: "fmt=json3")
+            } else if !baseURL.contains("fmt=") {
+                baseURL += "&fmt=json3"
+            }
+
+            guard let capURL = URL(string: baseURL) else {
+                session.finishTasksAndInvalidate()
+                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption track URL"])))
+                return
+            }
+
+            var capReq = URLRequest(url: capURL)
+            capReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+            session.dataTask(with: capReq) { cData, cResp, cErr in
+                defer { session.finishTasksAndInvalidate() }
+                if let cErr { completion(.failure(cErr)); return }
+                let code = (cResp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 429 {
+                    completion(.failure(NSError(domain: "nanoyt", code: 429, userInfo: [NSLocalizedDescriptionKey: "Captions rate-limited (429)"])))
+                    return
+                }
+                guard code == 200, let cData else {
+                    completion(.failure(NSError(domain: "nanoyt", code: code, userInfo: [NSLocalizedDescriptionKey: "Caption fetch failed (HTTP \(code))"])))
+                    return
+                }
+                let cues = Self.parseJSON3(cData)
+                completion(.success(cues))
+            }.resume()
+        }.resume()
+    }
+
+    // Matches the video's original spoken language first (manual preferred over ASR), avoiding auto-dubbed tracks and auto-translate 429s.
+    private static func pickSpokenCaptionTrack(renderer: [String: Any], tracks: [[String: Any]]) -> [String: Any]? {
+        let audioTracks = renderer["audioTracks"] as? [[String: Any]] ?? []
+        let defAudioIdx = (renderer["defaultAudioTrackIndex"] as? Int) ?? 0
+        let defAudio = (defAudioIdx >= 0 && defAudioIdx < audioTracks.count) ? audioTracks[defAudioIdx] : audioTracks.first
+
+        func langPrefix(_ raw: String) -> String {
+            raw.lowercased().split(separator: ".").first.map(String.init) ?? raw.lowercased()
+        }
+        func baseLang(_ raw: String) -> String {
+            langPrefix(raw).split(separator: "-").first.map(String.init) ?? raw.lowercased()
+        }
+        func isManual(_ t: [String: Any]) -> Bool {
+            (t["kind"] as? String) != "asr"
+        }
+        func bestForLang(_ targetBase: String) -> [String: Any]? {
+            let matching = tracks.filter { t in
+                guard let lc = t["languageCode"] as? String else { return false }
+                return baseLang(lc) == targetBase
+            }
+            return matching.first(where: isManual) ?? matching.first
+        }
+
+        // 1. Original spoken audio track language (e.g. "en-US.4" -> "en", "vi.4" -> "vi").
+        if let audioId = defAudio?["audioTrackId"] as? String, !audioId.isEmpty {
+            if let hit = bestForLang(baseLang(audioId)) { return hit }
+        }
+        // 2. YouTube's default caption track for the original audio track (preferring manual of same lang).
+        if let defCapIdx = defAudio?["defaultCaptionTrackIndex"] as? Int,
+           defCapIdx >= 0 && defCapIdx < tracks.count {
+            let t = tracks[defCapIdx]
+            if let lc = t["languageCode"] as? String, let hit = bestForLang(baseLang(lc)) { return hit }
+            return t
+        }
+        // 3. First caption index attached to default audio track (e.g. single-track Vietnamese ASR).
+        if let indices = defAudio?["captionTrackIndices"] as? [Int],
+           let firstIdx = indices.first, firstIdx >= 0 && firstIdx < tracks.count {
+            let t = tracks[firstIdx]
+            if let lc = t["languageCode"] as? String, let hit = bestForLang(baseLang(lc)) { return hit }
+            return t
+        }
+        // 4. Fallback priority: English -> Vietnamese -> first manual -> first track.
+        return bestForLang("en") ?? bestForLang("vi") ?? tracks.first(where: isManual) ?? tracks.first
+    }
+
+    private static func parseJSON3(_ data: Data) -> [CaptionCue] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let events = root["events"] as? [[String: Any]] else { return [] }
+        var cues: [CaptionCue] = []
+        for ev in events {
+            guard let startMs = (ev["tStartMs"] as? Double) ?? (ev["tStartMs"] as? Int).map(Double.init),
+                  let segs = ev["segs"] as? [[String: Any]] else { continue }
+            let durMs = (ev["dDurationMs"] as? Double) ?? (ev["dDurationMs"] as? Int).map(Double.init) ?? 3000
+            guard durMs >= 50 else { continue }
+
+            let raw = segs.compactMap { $0["utf8"] as? String }.joined()
+            let cleanedLines = raw
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !cleanedLines.isEmpty else { continue }
+
+            let text = cleanedLines.suffix(2).joined(separator: "\n")
+            let start = startMs / 1000.0
+            let end = (startMs + durMs) / 1000.0
+            if let last = cues.last, last.text == text && (start - last.end) <= 0.2 { continue }
+            cues.append(CaptionCue(start: start, end: end, text: text))
+        }
+        // Clamp overlapping rolling-ASR cue end times to the next cue's start so captions never flicker.
+        for i in 0..<max(0, cues.count - 1) {
+            if cues[i].end > cues[i + 1].start {
+                cues[i] = CaptionCue(start: cues[i].start, end: max(cues[i].start + 0.05, cues[i + 1].start), text: cues[i].text)
+            }
+        }
+        return cues
+    }
+
+    private func fetchCaptionsYTDLP(url: String, videoId: String?, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
         guard let bin = findYTDLP() else {
             completion(.failure(NSError(domain: "nanoyt", code: 1, userInfo: [NSLocalizedDescriptionKey: "yt-dlp not found"])))
             return
@@ -858,9 +1110,10 @@ final class Extractor {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: bin)
             let cookieArgs = browser == .off ? [] : ["--cookies-from-browser", browser.rawValue]
+            // Single-language request only (avoids multi-track timedtext bursts that trigger 429).
             proc.arguments = cookieArgs + [
                 "--no-playlist", "--no-warnings", "--skip-download", "--ignore-no-formats-error",
-                "--write-subs", "--write-auto-subs", "--sub-lang", "en,en-US,en-orig",
+                "--write-subs", "--write-auto-subs", "--sub-lang", "en",
                 "--sub-format", "vtt", "-o", outPrefix, url
             ]
             var env = ProcessInfo.processInfo.environment
@@ -878,11 +1131,12 @@ final class Extractor {
             guard let vttURL = files.first(where: { $0.pathExtension == "vtt" }),
                   let raw = try? String(contentsOf: vttURL, encoding: .utf8) else {
                 let errText = String(data: errData, encoding: .utf8) ?? ""
-                let msg = errText.contains("429") ? "Captions rate-limited (429)" : "No English captions available"
+                let msg = errText.contains("429") ? "Captions rate-limited (429)" : "No captions available"
                 completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])))
                 return
             }
             let cues = Self.parseVTT(raw)
+            if let videoId, !cues.isEmpty { CaptionCache.shared.save(videoId: videoId, cues: cues) }
             completion(.success(cues))
         }
     }
@@ -2825,6 +3079,7 @@ final class PlayerController {
 
     private static let speedDefaultsKey = "nanoyt.speed"
     private static let volumeDefaultsKey = "nanoyt.volume"
+    private static let ccDefaultsKey = "nanoyt.cc"
 
     private var track: TrackInfo?
     private var mode: PlaybackMode = .video
@@ -2857,6 +3112,7 @@ final class PlayerController {
             let savedVol = UserDefaults.standard.float(forKey: Self.volumeDefaultsKey)
             player.volume = min(1, max(0, savedVol))
         }
+        captionsEnabled = UserDefaults.standard.bool(forKey: Self.ccDefaultsKey)
         let scr = activeScreen().visibleFrame
         let initRect = NSRect(x: scr.maxX - 500, y: scr.minY + 24, width: 480, height: 270)
         panel = FloatingPanel(
@@ -3024,7 +3280,7 @@ final class PlayerController {
         }
     }
 
-    func open(url: String, audioOnly: Bool = false, enableCC: Bool = false, resumeAt: Double? = nil) {
+    func open(url: String, audioOnly: Bool = false, enableCC: Bool? = nil, resumeAt: Double? = nil) {
         WatchLedger.shared.flushSession(endSession: true)
         if audioOnly && mode != .audioPill { setMode(.audioPill) }
         if !audioOnly && mode != .video { setMode(.video) }
@@ -3033,7 +3289,7 @@ final class PlayerController {
         captionsLoadedForURL = nil
         captionsLoading = false
         captionBanner = nil
-        captionsEnabled = enableCC
+        captionsEnabled = enableCC ?? UserDefaults.standard.bool(forKey: Self.ccDefaultsKey)
         videoView.setCaption(nil)
         videoView.setChapters([], duration: 0)
 
@@ -3257,6 +3513,7 @@ final class PlayerController {
 
     func toggleCaptions() {
         captionsEnabled.toggle()
+        UserDefaults.standard.set(captionsEnabled, forKey: Self.ccDefaultsKey)
         captionBanner = nil
         if captionsEnabled {
             ensureCaptionsLoaded()
@@ -3271,7 +3528,7 @@ final class PlayerController {
         if captionsLoadedForURL == url { refreshUI(); return }
         captionsLoading = true
         refreshUI()
-        extractor.fetchCaptions(url: url) { [weak self] result in
+        extractor.fetchCaptions(url: url, videoId: track?.videoId) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.track?.sourceURL == url else { return }
                 self.captionsLoading = false
@@ -3531,7 +3788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let url = args[idx + 1]
             // --1080p kept as a silent no-op for backward compatibility (1080p is always the target).
             let audio = args.contains("--audio")
-            let cc = args.contains("--cc")
+            let ccOverride: Bool? = args.contains("--cc") ? true : nil
             if args.contains("--mute") { playerCtrl.toggleMute() }
             if let si = args.firstIndex(of: "--speed"), si + 1 < args.count, let sp = Float(args[si + 1]) {
                 playerCtrl.setSpeed(sp, persist: false)
@@ -3541,7 +3798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 playerCtrl.snap(to: corner)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.playerCtrl.open(url: url, audioOnly: audio, enableCC: cc)
+                self?.playerCtrl.open(url: url, audioOnly: audio, enableCC: ccOverride)
             }
         }
     }
