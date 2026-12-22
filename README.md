@@ -1,6 +1,6 @@
 # nanoyt
 
-> **Project Status: Feature-Complete Appliance (`v0.2.0` · 2026-12-22)** — `nanoyt` is intentionally frozen with no feature roadmap. While our companion browser experiment (`nanoweb`) was concluded under the lessons in its *Bitter Lesson* postmortem, `nanoyt` solves one narrow gap neither Chrome nor Safari closes (`47 MB` 1080p hardware decode floating over native macOS Full-Screen Spaces during coding/`tmux` sessions). Active development is stopped; future changes are limited to fixing real playback breakages (and running `brew upgrade yt-dlp` when YouTube shifts stream signatures).
+> **Project Status: Feature-Complete Appliance (`v0.2.0` · 2026-12-22)** — `nanoyt` is intentionally frozen with no feature roadmap. While our companion browser experiment ([`nanoweb`](https://github.com/vietphuon/nanoweb)) was concluded under the lessons in [The Bitter Lesson of Nano Software](https://github.com/vietphuon/nanoweb/blob/main/BITTER_LESSON.md), `nanoyt` solves one narrow gap neither Chrome nor Safari closes (`47 MB` 1080p hardware decode floating over native macOS Full-Screen Spaces during coding/`tmux` sessions). Active development is stopped; future changes are limited to fixing real playback breakages (and running `brew upgrade yt-dlp` when YouTube shifts stream signatures).
 
 ![nanoyt](assets/hero.png)
 
@@ -77,9 +77,9 @@ Press **`⌘⇧Y`** (or click the menu-bar icon) anywhere — including inside a
 
 ### Prebuilt release binary
 
-Download `NanoYT-0.1.1.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
+Download `NanoYT-0.2.0.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
 
-Because `v0.1.1` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
+Because `v0.2.0` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
 
 ```zsh
 xattr -cr /Applications/NanoYT.app
