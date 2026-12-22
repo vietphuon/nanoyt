@@ -1,10 +1,12 @@
 # nanoyt
 
+> **Project Status: Feature-Complete Appliance (`v0.2.0` · 2026-12-22)** — `nanoyt` is intentionally frozen with no feature roadmap. While our companion browser experiment (`nanoweb`) was concluded under the lessons in its *Bitter Lesson* postmortem, `nanoyt` solves one narrow gap neither Chrome nor Safari closes (`47 MB` 1080p hardware decode floating over native macOS Full-Screen Spaces during coding/`tmux` sessions). Active development is stopped; future changes are limited to fixing real playback breakages (and running `brew upgrade yt-dlp` when YouTube shifts stream signatures).
+
 ![nanoyt](assets/hero.png)
 
 The simplest native macOS floating YouTube player that actually stays visible over **native macOS Full-Screen Spaces**.
 
-The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~3,600 lines) and compiles via `swiftc` into a `614 KB` binary (`2.0 MB` `.app` bundle with Retina icon). Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
+The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~4,000 lines) and compiles via `swiftc` into a single native `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
 
 ---
 
