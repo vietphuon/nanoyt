@@ -1,12 +1,12 @@
-// Offline zero-dependency parser fixture test suite for NanoYT.
+// Offline zero-dependency parser fixture test suite for NanoTube.
 // Zero GUI launch, zero YouTube network calls.
 //
 // Run from the repo root:
-//   swiftc -DNANOYT_TESTING \
+//   swiftc -DNANOTUBE_TESTING \
 //     -framework AppKit -framework AVFoundation -framework Carbon \
 //     -framework MediaPlayer -framework Network \
-//     nanoyt.swift tests/test_nanoyt.swift \
-//     -o /tmp/test_nanoyt && /tmp/test_nanoyt
+//     nanotube.swift tests/test_nanotube.swift \
+//     -o /tmp/test_nanotube && /tmp/test_nanotube
 
 import Foundation
 
@@ -167,7 +167,7 @@ private func testVTTCaptionParsing() {
     Flash transition
 
     00:00:02.000 --> 00:00:05.500 align:start
-    <c>Hello</c> <00:00:02.500><c>&amp;lt;Swift&amp;gt; &amp; NanoYT</c>
+    <c>Hello</c> <00:00:02.500><c>&amp;lt;Swift&amp;gt; &amp; NanoTube</c>
     Second line &#39;quoted&#39;
 
     01:02.500 --> 01:05.000
@@ -178,7 +178,7 @@ private func testVTTCaptionParsing() {
     if cues.count == 2 {
         checkApprox(cues[0].start, 2.0, "VTT cue 0 start")
         checkApprox(cues[0].end, 5.5, "VTT cue 0 end")
-        checkEqual(cues[0].text, "Hello &lt;Swift&gt; & NanoYT\nSecond line 'quoted'", "VTT strips tags and decodes entities without double-decoding")
+        checkEqual(cues[0].text, "Hello &lt;Swift&gt; & NanoTube\nSecond line 'quoted'", "VTT strips tags and decodes entities without double-decoding")
         checkApprox(cues[1].start, 62.5, "VTT MM:SS.mmm start")
         checkApprox(cues[1].end, 65.0, "VTT MM:SS.mmm end")
     }
@@ -378,7 +378,7 @@ private func testRunYTDLPConcurrentStderrDrain() {
     // Regression test for 64 KB stderr pipe-buffer deadlock: local mock script writes >128 KB to stderr
     // BEFORE writing valid JSON to stdout (zero network calls, zero real yt-dlp invocation).
     let fm = FileManager.default
-    let tempDir = fm.temporaryDirectory.appendingPathComponent("nanoyt-pipe-test-\(UUID().uuidString)", isDirectory: true)
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("nanotube-pipe-test-\(UUID().uuidString)", isDirectory: true)
     try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: tempDir) }
 
@@ -402,13 +402,13 @@ private func testRunYTDLPConcurrentStderrDrain() {
         return
     }
 
-    let prevEnv = ProcessInfo.processInfo.environment["NANOYT_YTDLP"]
-    setenv("NANOYT_YTDLP", mockBin.path, 1)
+    let prevEnv = ProcessInfo.processInfo.environment["NANOTUBE_YTDLP"]
+    setenv("NANOTUBE_YTDLP", mockBin.path, 1)
     defer {
         if let prevEnv {
-            setenv("NANOYT_YTDLP", prevEnv, 1)
+            setenv("NANOTUBE_YTDLP", prevEnv, 1)
         } else {
-            unsetenv("NANOYT_YTDLP")
+            unsetenv("NANOTUBE_YTDLP")
         }
     }
 
@@ -430,7 +430,7 @@ private func testRunYTDLPConcurrentStderrDrain() {
 }
 
 @main
-enum NanoYTTestRunner {
+enum NanoTubeTestRunner {
     static func main() {
         testYouTubeURLAndTimestampParsing()
         testInnertubeCaptionTrackSelection()
@@ -440,7 +440,7 @@ enum NanoYTTestRunner {
         testParseSearchFixtures()
         testRunYTDLPConcurrentStderrDrain()
 
-        print("NanoYT offline tests: \(passed) passed, \(failed) failed")
+        print("NanoTube offline tests: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)
         }

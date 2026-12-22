@@ -1,4 +1,4 @@
-// nanoyt — Minimal native macOS floating YouTube player.
+// nanotube — Minimal native macOS floating YouTube player.
 // Floats over native macOS Full-Screen Spaces via borderless NSPanel + AVPlayer (VideoToolbox).
 // Build: ./build.sh  |  Requires: yt-dlp (brew install yt-dlp)
 
@@ -39,7 +39,7 @@ enum CookieBrowser: String, CaseIterable {
         }
     }
 
-    private static let defaultsKey = "nanoyt.cookieBrowser"
+    private static let defaultsKey = "nanotube.cookieBrowser"
     static var current: CookieBrowser {
         get { CookieBrowser(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .off }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
@@ -398,11 +398,17 @@ final class CaptionCache {
     private let maxBytes = 10 * 1024 * 1024
 
     private init() {
-        if let env = ProcessInfo.processInfo.environment["NANOYT_DATA_DIR"], !env.isEmpty {
+        if let env = ProcessInfo.processInfo.environment["NANOTUBE_DATA_DIR"], !env.isEmpty {
             dir = URL(fileURLWithPath: env).appendingPathComponent("captions", isDirectory: true)
         } else {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            dir = caches.appendingPathComponent("NanoYT/captions", isDirectory: true)
+            let newRoot = caches.appendingPathComponent("NanoTube", isDirectory: true)
+            let legacyRoot = caches.appendingPathComponent("NanoYT", isDirectory: true)
+            if !FileManager.default.fileExists(atPath: newRoot.path),
+               FileManager.default.fileExists(atPath: legacyRoot.path) {
+                try? FileManager.default.moveItem(at: legacyRoot, to: newRoot)
+            }
+            dir = newRoot.appendingPathComponent("captions", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
@@ -477,11 +483,17 @@ final class WatchLedger {
     init(directory: URL? = nil) {
         if let dir = directory {
             baseDir = dir
-        } else if let env = ProcessInfo.processInfo.environment["NANOYT_DATA_DIR"], !env.isEmpty {
+        } else if let env = ProcessInfo.processInfo.environment["NANOTUBE_DATA_DIR"], !env.isEmpty {
             baseDir = URL(fileURLWithPath: env)
         } else {
             let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            baseDir = appSup.appendingPathComponent("NanoYT", isDirectory: true)
+            let newDir = appSup.appendingPathComponent("NanoTube", isDirectory: true)
+            let legacyDir = appSup.appendingPathComponent("NanoYT", isDirectory: true)
+            if !FileManager.default.fileExists(atPath: newDir.path),
+               FileManager.default.fileExists(atPath: legacyDir.path) {
+                try? FileManager.default.moveItem(at: legacyDir, to: newDir)
+            }
+            baseDir = newDir
         }
         ledgerURL = baseDir.appendingPathComponent("ledger.json")
         pinnedURL = baseDir.appendingPathComponent("pinned.json")
@@ -664,7 +676,7 @@ final class WatchLedger {
                     duration: rec.duration, startedAt: activeStartedAt,
                     endedAt: Date().timeIntervalSince1970, watchedSeconds: activeWatchedSeconds,
                     endPosition: activeLastPos, maxPosition: activeMaxPos,
-                    rewindCount: activeRewinds, avgSpeed: avgSp, source: "nanoyt"
+                    rewindCount: activeRewinds, avgSpeed: avgSp, source: "nanotube"
                 ))
             }
             activeId = nil
@@ -729,7 +741,7 @@ final class WatchLedger {
     func importTakeout(from fileURL: URL) throws -> (events: Int, videos: Int, rewatched: Int) {
         let data = try Data(contentsOf: fileURL)
         guard let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw NSError(domain: "nanoyt", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected JSON array from Google Takeout watch-history.json"])
+            throw NSError(domain: "nanotube", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected JSON array from Google Takeout watch-history.json"])
         }
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -803,7 +815,7 @@ final class WatchLedger {
 }
 
 func findYTDLP() -> String? {
-    if let env = ProcessInfo.processInfo.environment["NANOYT_YTDLP"],
+    if let env = ProcessInfo.processInfo.environment["NANOTUBE_YTDLP"],
        FileManager.default.isExecutableFile(atPath: env) { return env }
     for path in ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"] {
         if FileManager.default.isExecutableFile(atPath: path) { return path }
@@ -822,7 +834,7 @@ func activeScreen() -> NSScreen {
 
 final class HLSBridge {
     private var listener: NWListener?
-    private let queue = DispatchQueue(label: "nanoyt.hls")
+    private let queue = DispatchQueue(label: "nanotube.hls")
     private let lock = NSLock()
     private var manifests: [String: Data] = [:]
     private var counter = 0
@@ -895,7 +907,7 @@ final class HLSBridge {
 // MARK: - yt-dlp Extractor
 
 final class Extractor {
-    private let queue = DispatchQueue(label: "nanoyt.ytdlp", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "nanotube.ytdlp", qos: .userInitiated)
     private var activeProcess: Process?
     private let procLock = NSLock()
 
@@ -1005,7 +1017,7 @@ final class Extractor {
 
     private func fetchCaptionsInnertube(videoId: String, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
         guard let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
-            completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption URL"])))
+            completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption URL"])))
             return
         }
         let bodyObj: [String: Any] = [
@@ -1019,7 +1031,7 @@ final class Extractor {
             "videoId": videoId
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: bodyObj) else {
-            completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Caption request encode failed"])))
+            completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: "Caption request encode failed"])))
             return
         }
 
@@ -1048,14 +1060,14 @@ final class Extractor {
                   let tracks = ren["captionTracks"] as? [[String: Any]],
                   !tracks.isEmpty else {
                 session.finishTasksAndInvalidate()
-                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
+                completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
                 return
             }
 
             guard let picked = Self.pickSpokenCaptionTrack(renderer: ren, tracks: tracks),
                   var baseURL = picked["baseUrl"] as? String else {
                 session.finishTasksAndInvalidate()
-                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
+                completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: "No captions available"])))
                 return
             }
 
@@ -1067,7 +1079,7 @@ final class Extractor {
 
             guard let capURL = URL(string: baseURL) else {
                 session.finishTasksAndInvalidate()
-                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption track URL"])))
+                completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid caption track URL"])))
                 return
             }
 
@@ -1078,11 +1090,11 @@ final class Extractor {
                 if let cErr { completion(.failure(cErr)); return }
                 let code = (cResp as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 429 {
-                    completion(.failure(NSError(domain: "nanoyt", code: 429, userInfo: [NSLocalizedDescriptionKey: "Captions rate-limited (429)"])))
+                    completion(.failure(NSError(domain: "nanotube", code: 429, userInfo: [NSLocalizedDescriptionKey: "Captions rate-limited (429)"])))
                     return
                 }
                 guard code == 200, let cData else {
-                    completion(.failure(NSError(domain: "nanoyt", code: code, userInfo: [NSLocalizedDescriptionKey: "Caption fetch failed (HTTP \(code))"])))
+                    completion(.failure(NSError(domain: "nanotube", code: code, userInfo: [NSLocalizedDescriptionKey: "Caption fetch failed (HTTP \(code))"])))
                     return
                 }
                 let cues = Self.parseJSON3(cData)
@@ -1171,12 +1183,12 @@ final class Extractor {
 
     private func fetchCaptionsYTDLP(url: String, videoId: String?, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
         guard let bin = findYTDLP() else {
-            completion(.failure(NSError(domain: "nanoyt", code: 1, userInfo: [NSLocalizedDescriptionKey: "yt-dlp not found"])))
+            completion(.failure(NSError(domain: "nanotube", code: 1, userInfo: [NSLocalizedDescriptionKey: "yt-dlp not found"])))
             return
         }
         let browser = CookieBrowser.current
         DispatchQueue.global(qos: .userInitiated).async {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nanoyt-cc-\(UUID().uuidString)")
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nanotube-cc-\(UUID().uuidString)")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -1206,7 +1218,7 @@ final class Extractor {
                   let raw = try? String(contentsOf: vttURL, encoding: .utf8) else {
                 let errText = String(data: errData, encoding: .utf8) ?? ""
                 let msg = errText.contains("429") ? "Captions rate-limited (429)" : "No captions available"
-                completion(.failure(NSError(domain: "nanoyt", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])))
+                completion(.failure(NSError(domain: "nanotube", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])))
                 return
             }
             let cues = Self.parseVTT(raw)
@@ -1286,7 +1298,7 @@ final class Extractor {
 
     private func runYTDLP(args: [String], completion: @escaping (Result<Data, Error>) -> Void) {
         guard let bin = findYTDLP() else {
-            completion(.failure(NSError(domain: "nanoyt", code: 1, userInfo: [
+            completion(.failure(NSError(domain: "nanotube", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "yt-dlp not found. Run: brew install yt-dlp"
             ])))
             return
@@ -1339,7 +1351,7 @@ final class Extractor {
                 } else {
                     msg = rawErr.split(separator: "\n").last.map(String.init) ?? "yt-dlp failed (code \(proc.terminationStatus))"
                 }
-                completion(.failure(NSError(domain: "nanoyt", code: Int(proc.terminationStatus), userInfo: [
+                completion(.failure(NSError(domain: "nanotube", code: Int(proc.terminationStatus), userInfo: [
                     NSLocalizedDescriptionKey: msg
                 ])))
                 return
@@ -1350,7 +1362,7 @@ final class Extractor {
 
     static func parseTrack(_ data: Data, sourceURL: String) throws -> TrackInfo {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "nanoyt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid yt-dlp JSON"])
+            throw NSError(domain: "nanotube", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid yt-dlp JSON"])
         }
         let videoId = (root["id"] as? String) ?? extractYouTubeVideoID(from: sourceURL) ?? ""
         let title = root["title"] as? String ?? "Untitled"
@@ -1438,7 +1450,7 @@ final class Extractor {
             ?? [:]
 
         if hlsVideo == nil && fallbackMP4 == nil && directAudioURL == nil {
-            throw NSError(domain: "nanoyt", code: 3, userInfo: [NSLocalizedDescriptionKey: "No playable H.264/AAC stream found"])
+            throw NSError(domain: "nanotube", code: 3, userInfo: [NSLocalizedDescriptionKey: "No playable H.264/AAC stream found"])
         }
 
         let rawChapters = root["chapters"] as? [[String: Any]] ?? []
@@ -1559,7 +1571,7 @@ final class Extractor {
 
     private static func parseChannel(_ data: Data, fallbackURL: String) throws -> ChannelListing {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw NSError(domain: "nanoyt", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid channel JSON"])
+            throw NSError(domain: "nanotube", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid channel JSON"])
         }
         let chId = root["channel_id"] as? String
         let chName = (root["channel"] as? String)
@@ -2573,7 +2585,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
         bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
         bg.layer?.borderWidth = 1
 
-        let icon = NSImageView(image: NSImage(systemSymbolName: "play.rectangle.fill", accessibilityDescription: "NanoYT")!)
+        let icon = NSImageView(image: NSImage(systemSymbolName: "play.rectangle.fill", accessibilityDescription: "NanoTube")!)
         icon.contentTintColor = .systemRed
         icon.symbolConfiguration = .init(pointSize: 17, weight: .semibold)
         icon.setContentHuggingPriority(.required, for: .horizontal)
@@ -2973,7 +2985,7 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSTableViewDataSo
                 case .pinned: hintLabel.stringValue = WatchLedger.shared.pinnedChannels.isEmpty
                     ? "Pin your favorite podcast channels for an instant RSS feed"
                     : "No non-Short videos in recent RSS · Toggle 'No Shorts' or click a channel chip"
-                case .rewatched: hintLabel.stringValue = "No rewatches recorded yet · Watch in NanoYT or click Import Takeout…"
+                case .rewatched: hintLabel.stringValue = "No rewatches recorded yet · Watch in NanoTube or click Import Takeout…"
                 case .continueTab: hintLabel.stringValue = "No unfinished videos yet · Play a podcast to track resume position"
                 }
             }
@@ -3192,11 +3204,11 @@ final class PlayerController {
     private var isExtracting = false
     private var hasLoadedVideoStream = false
     private var timeControlObs: NSKeyValueObservation?
-    private let debugEnabled = ProcessInfo.processInfo.environment["NANOYT_DEBUG"] == "1"
+    private let debugEnabled = ProcessInfo.processInfo.environment["NANOTUBE_DEBUG"] == "1"
 
-    private static let speedDefaultsKey = "nanoyt.speed"
-    private static let volumeDefaultsKey = "nanoyt.volume"
-    private static let ccDefaultsKey = "nanoyt.cc"
+    private static let speedDefaultsKey = "nanotube.speed"
+    private static let volumeDefaultsKey = "nanotube.volume"
+    private static let ccDefaultsKey = "nanotube.cc"
 
     private var track: TrackInfo?
     private var mode: PlaybackMode = .video
@@ -3246,7 +3258,7 @@ final class PlayerController {
         panel.hasShadow = true
         panel.contentAspectRatio = NSSize(width: 16, height: 9)
         panel.minSize = NSSize(width: 288, height: 162)
-        panel.setFrameAutosaveName("NanoYTVideo")
+        panel.setFrameAutosaveName("NanoTubeVideo")
         if panel.frame.width < 320 || panel.frame.height < 180 {
             panel.setFrame(initRect, display: false)
         }
@@ -3470,7 +3482,7 @@ final class PlayerController {
 
     private func debugLog(_ msg: String) {
         guard debugEnabled else { return }
-        FileHandle.standardError.write(Data("[nanoyt] \(msg)\n".utf8))
+        FileHandle.standardError.write(Data("[nanotube] \(msg)\n".utf8))
     }
 
     private func loadCurrentStream(seekTo seconds: Double, autoPlay: Bool, forceFallback: Bool = false) {
@@ -3745,7 +3757,7 @@ final class PlayerController {
             videoView.playerLayer.player = player
             let target = savedVideoFrame ?? NSRect(x: panel.frame.maxX - 480, y: panel.frame.minY, width: 480, height: 270)
             panel.setFrame(target, display: true, animate: true)
-            panel.setFrameAutosaveName("NanoYTVideo")
+            panel.setFrameAutosaveName("NanoTubeVideo")
         }
     }
 
@@ -3796,7 +3808,7 @@ final class PlayerController {
     private func refreshUI() {
         let elapsed = player.currentTime().seconds.isFinite ? max(0, player.currentTime().seconds) : 0
         let dur = currentDuration()
-        let title = track?.title ?? "NanoYT"
+        let title = track?.title ?? "NanoTube"
         let playing = player.rate > 0
         let speed = speeds[speedIndex]
         if mode == .video {
@@ -3930,9 +3942,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            btn.image = NSImage(systemSymbolName: "play.rectangle.fill", accessibilityDescription: "NanoYT")
+            btn.image = NSImage(systemSymbolName: "play.rectangle.fill", accessibilityDescription: "NanoTube")
             btn.image?.isTemplate = true
-            btn.toolTip = "NanoYT (⌘⇧Y) — Right-click for menu"
+            btn.toolTip = "NanoTube (⌘⇧Y) — Right-click for menu"
             btn.target = self
             btn.action = #selector(statusClicked(_:))
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -3963,7 +3975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(cookieRoot)
 
             menu.addItem(.separator())
-            menu.addItem(withTitle: "Quit NanoYT", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            menu.addItem(withTitle: "Quit NanoTube", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             statusItem.menu = menu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
@@ -3994,9 +4006,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-#if !NANOYT_TESTING
+#if !NANOTUBE_TESTING
 @main
-private enum NanoYTApp {
+private enum NanoTubeApp {
     private static let delegate = AppDelegate()
 
     static func main() {

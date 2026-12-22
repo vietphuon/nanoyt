@@ -1,12 +1,12 @@
-# nanoyt
+# nanotube
 
-> **Project Status: Feature-Complete Appliance (`v0.2.0` · 2026-12-22)** — `nanoyt` is intentionally frozen with no feature roadmap. While our companion browser experiment ([`nanoweb`](https://github.com/vietphuon/nanoweb)) was concluded under the lessons in [The Bitter Lesson of Nano Software](https://github.com/vietphuon/nanoweb/blob/main/BITTER_LESSON.md), `nanoyt` solves one narrow gap neither Chrome nor Safari closes (`47 MB` 1080p hardware decode floating over native macOS Full-Screen Spaces during coding/`tmux` sessions). Active development is stopped; future changes are limited to fixing real playback breakages (and running `brew upgrade yt-dlp` when YouTube shifts stream signatures).
+> **Project Status: Feature-Complete Appliance (`v0.2.0` · 2026-12-22)** — `nanotube` (formerly `nanoyt`) is intentionally frozen with no feature roadmap. While our companion browser experiment ([`nanoweb`](https://github.com/vietphuon/nanoweb)) was concluded under the lessons in [The Bitter Lesson of Nano Software](https://github.com/vietphuon/nanoweb/blob/main/BITTER_LESSON.md), `nanotube` solves one narrow gap neither Chrome nor Safari closes (`47 MB` 1080p hardware decode floating over native macOS Full-Screen Spaces during coding/`tmux` sessions). Active development is stopped; future changes are limited to fixing real playback breakages (and running `brew upgrade yt-dlp` when YouTube shifts stream signatures).
 
-![nanoyt](assets/hero.png)
+![nanotube](assets/hero.png)
 
 The simplest native macOS floating YouTube player that actually stays visible over **native macOS Full-Screen Spaces**.
 
-The entire application lives in one Swift file ([`nanoyt.swift`](nanoyt.swift), ~4,000 lines) and compiles via `swiftc` into a single native `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
+The entire application lives in one Swift file ([`nanotube.swift`](nanotube.swift), ~4,000 lines) and compiles via `swiftc` into a single native `.app` bundle. Zero Electron, zero Xcode project, zero `ffmpeg`, zero Accessibility permissions.
 
 ---
 
@@ -17,7 +17,7 @@ If you code inside native macOS Full-Screen Spaces (VS Code, Cursor, Antigravity
 1. **Browser memory tax.** Even a single clean 1080p YouTube tab in Chrome burns `~708 MB` of physical memory (`1.58 GB` RSS across `14` processes) and `~31%` CPU. On an 8 GB Mac alongside an editor and local tooling, that pushes you straight into swap.
 2. **Full-Screen Space isolation.** Standard `NSWindow` players (Chrome PiP, Safari, IINA, `mpv --ontop`) disappear the moment you swipe into a native Full-Screen Space.
 
-`nanoyt` fixes both using two small native macOS primitives:
+`nanotube` fixes both using two small native macOS primitives:
 - A borderless, non-activating `NSPanel` (`collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`, `level = .floating`) paired with a Carbon `RegisterEventHotKey` (`⌘⇧Y`) launcher at `.statusBar` level, so both the player and search bar float cleanly over Full-Screen Spaces without stealing focus.
 - Native Apple `AVPlayer` + VideoToolbox hardware H.264 decode, fed by `yt-dlp` HLS streams through a tiny loopback `127.0.0.1` master `.m3u8` bridge (`HLSBridge`). That keeps up to 1080p video and original-language AAC audio locked inside one `AVPlayer` with zero `ffmpeg` remuxing.
 
@@ -30,9 +30,9 @@ Measured on an **M1 MacBook Air (8 GB RAM)** playing the same 2-hour YouTube lec
 | Player / Mode | Processes | `phys_footprint` (Median / Peak) | `ps` RSS (Median / Peak) | Mean CPU | Floats over Full-Screen Spaces? |
 |---|---:|---:|---:|---:|:---:|
 | **Google Chrome** (clean 1-tab, `1080p`) | `14` | **`708.1 MB`** / `741.8 MB` | `1,578.8 MB` / `1,634.4 MB` | `31.4%` | No |
-| **`nanoyt` 1080p** (`1920×1080`) | `1` | **`47.3 MB`** / `47.7 MB` | `102.5 MB` / `102.9 MB` | `6.4%` | **Yes** |
-| **`nanoyt` 720p** (`1280×720`, default) | `1` | **`48.0 MB`** / `48.3 MB` | `103.2 MB` / `103.5 MB` | `4.9%` | **Yes** |
-| **`nanoyt` Audio-only pill** (`280×48`) | `1` | **`40.0 MB`** / `40.3 MB` | `92.5 MB` / `92.7 MB` | `2.0%` | **Yes** |
+| **`nanotube` 1080p** (`1920×1080`) | `1` | **`47.3 MB`** / `47.7 MB` | `102.5 MB` / `102.9 MB` | `6.4%` | **Yes** |
+| **`nanotube` 720p** (`1280×720`, default) | `1` | **`48.0 MB`** / `48.3 MB` | `103.2 MB` / `103.5 MB` | `4.9%` | **Yes** |
+| **`nanotube` Audio-only pill** (`280×48`) | `1` | **`40.0 MB`** / `40.3 MB` | `92.5 MB` / `92.7 MB` | `2.0%` | **Yes** |
 
 That is **`15×` lower physical memory** (`47 MB` vs `708 MB`) and **`4.9×` lower CPU** (`6.4%` vs `31.4%`) at 1080p against a brand-new single-tab Chrome profile.
 
@@ -67,34 +67,34 @@ Building locally takes ~5 seconds and avoids macOS Gatekeeper prompts:
 
 ```zsh
 brew install yt-dlp
-git clone https://github.com/vietphuon/nanoyt.git
-cd nanoyt
+git clone https://github.com/vietphuon/nanotube.git
+cd nanotube
 ./build.sh
-open -g NanoYT.app
+open -g NanoTube.app
 ```
 
 Press **`⌘⇧Y`** (or click the menu-bar icon) anywhere — including inside a Full-Screen IDE — to paste a YouTube link or search YouTube directly. Right-click the menu-bar icon to quit.
 
 ### Prebuilt release binary
 
-Download `NanoYT-0.2.0.zip` from [GitHub Releases](https://github.com/vietphuon/nanoyt/releases), unzip `NanoYT.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
+Download `NanoTube-0.2.0.zip` from [GitHub Releases](https://github.com/vietphuon/nanotube/releases), unzip `NanoTube.app` into `/Applications`, and install `yt-dlp` (`brew install yt-dlp`).
 
 Because `v0.2.0` is ad-hoc signed without a paid Apple Developer notarization certificate, macOS Gatekeeper will quarantine the downloaded zip on first launch. Clear quarantine once:
 
 ```zsh
-xattr -cr /Applications/NanoYT.app
-open -g /Applications/NanoYT.app
+xattr -cr /Applications/NanoTube.app
+open -g /Applications/NanoTube.app
 ```
 
-A Homebrew Cask definition is also included at [`Casks/nanoyt.rb`](Casks/nanoyt.rb) (`depends_on formula: "yt-dlp"`).
+A Homebrew Cask definition is also included at [`Casks/nanotube.rb`](Casks/nanotube.rb) (`depends_on formula: "yt-dlp"`).
 
 ### Optional CLI flags
 
 ```zsh
-./NanoYT.app/Contents/MacOS/NanoYT --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --speed 2
+./NanoTube.app/Contents/MacOS/NanoTube --play "https://www.youtube.com/watch?v=kCc8FmEb1nY" --speed 2
 ```
 
-Supported flags: `--play <url>`, `--audio`, `--cc`, `--mute`, `--speed <1|2>`, `--corner <1..4>`, `--cookies <off|chrome|safari|brave|arc|firefox>` (`--1080p` is accepted as a no-op since 1080p is always the target). Set `NANOYT_DEBUG=1` for stderr playback diagnostics.
+Supported flags: `--play <url>`, `--audio`, `--cc`, `--mute`, `--speed <1|2>`, `--corner <1..4>`, `--cookies <off|chrome|safari|brave|arc|firefox>` (`--1080p` is accepted as a no-op since 1080p is always the target). Set `NANOTUBE_DEBUG=1` for stderr playback diagnostics.
 
 ---
 
@@ -121,9 +121,9 @@ Supported flags: `--play <url>`, `--audio`, `--cc`, `--mute`, `--speed <1|2>`, `
 
 ## How it works (code tour)
 
-Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you can read it in one sitting:
+Everything is in [`nanotube.swift`](nanotube.swift), organized top-to-bottom so you can read it in one sitting:
 
-- **`WatchLedger` & `ThumbLoader`** — Local-first JSON watch ledger (`~/Library/Application Support/NanoYT/ledger.json`, `pinned.json`, and append-only `events.jsonl`) tracking resume positions, speed-invariant replay ratios, micro-rewinds, spaced returns (`>= 7d` apart), and optional one-click Google Takeout (`watch-history.json`) imports. `ThumbLoader` fetches YouTube's built-in 50% midpoint frame (`mq2.jpg`, ~6 KB, HackerTube-style anti-clickbait) into a bounded cache that clears whenever the HUD closes.
+- **`WatchLedger` & `ThumbLoader`** — Local-first JSON watch ledger (`~/Library/Application Support/NanoTube/ledger.json`, `pinned.json`, and append-only `events.jsonl`) tracking resume positions, speed-invariant replay ratios, micro-rewinds, spaced returns (`>= 7d` apart), and optional one-click Google Takeout (`watch-history.json`) imports. `ThumbLoader` fetches YouTube's built-in 50% midpoint frame (`mq2.jpg`, ~6 KB, HackerTube-style anti-clickbait) into a bounded cache that clears whenever the HUD closes.
 - **`HLSBridge`** — Minimal loopback `NWListener` on an ephemeral `127.0.0.1` port serving a 6-line master `.m3u8` that pairs `yt-dlp`'s best H.264 HLS video variant up to `1080p` (with a silent `480p` ABR fallback) with the original-language AAC HLS audio track (`234-*`). Falls back to progressive MP4 if HLS is unavailable.
 - **`Extractor` & `CaptionCache`** — Invokes `yt-dlp` with a trimmed `--print` JSON projection, fetches scrollable channel `/videos` lists (`--flat-playlist`) and search results, polls pinned channels in parallel via YouTube RSS (~0.35s, with Shorts detection), and fetches spoken-language `json3` captions directly via YouTube's Innertube `ANDROID` API (avoiding `web`/`tv` 429 rate limits) with a 10 MB local disk cache and single-track `yt-dlp` fallback.
 - **`FloatingPanel`, `PlayerView`, `AudioPillView`** — Non-activating `16:9` aspect-locked `NSPanel` with hover controls (browse-channel button, chapter ticks, `±10s`, `CC`, `1x`/`2x` speed, hover-reveal vertical volume slider) and a `280×48` audio-only pill that detaches `AVPlayerLayer` and switches to the audio-only HLS stream.
@@ -134,9 +134,9 @@ Everything is in [`nanoyt.swift`](nanoyt.swift), organized top-to-bottom so you 
 
 ## Scope & limitations
 
-`nanoyt` is intentionally small and opinionated:
+`nanotube` is intentionally small and opinionated:
 - **No browser chrome:** No YouTube home feed, recommendations, comments, playlists, or account login. Paste a URL or search, watch, close.
-- **Spoken-language captions:** On-demand `CC` auto-matches the video's spoken language (preferring manual over auto-generated, e.g., English or Vietnamese) and caches cues locally under `~/Library/Caches/NanoYT/captions/`.
+- **Spoken-language captions:** On-demand `CC` auto-matches the video's spoken language (preferring manual over auto-generated, e.g., English or Vietnamese) and caches cues locally under `~/Library/Caches/NanoTube/captions/`.
 - **VPN / shared IPs:** YouTube may ask you to sign in ("confirm you're not a bot") on VPNs or Cloudflare WARP. Right-click the menu-bar icon → **Browser Cookies** (`Chrome`, `Safari`, `Brave`, `Arc`, `Firefox`) to pass `--cookies-from-browser` to `yt-dlp`.
 - **Depends on `yt-dlp`:** When YouTube changes stream signatures, run `brew upgrade yt-dlp`.
 

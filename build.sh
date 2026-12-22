@@ -1,11 +1,11 @@
 #!/bin/zsh
-# Builds NanoYT.app next to this script using swiftc (no Xcode project required).
+# Builds NanoTube.app next to this script using swiftc (no Xcode project required).
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="NanoYT.app"
-BIN="$APP/Contents/MacOS/NanoYT"
-VERSION="${NANOYT_VERSION:-0.2.0}"
+APP="NanoTube.app"
+BIN="$APP/Contents/MacOS/NanoTube"
+VERSION="${NANOTUBE_VERSION:-0.2.0}"
 SIGN_ID="${SIGN_IDENTITY:--}"
 
 rm -rf "$APP"
@@ -27,10 +27,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>dev.nanoyt.app</string>
-  <key>CFBundleName</key><string>NanoYT</string>
-  <key>CFBundleDisplayName</key><string>NanoYT</string>
-  <key>CFBundleExecutable</key><string>NanoYT</string>
+  <key>CFBundleIdentifier</key><string>dev.nanotube.app</string>
+  <key>CFBundleName</key><string>NanoTube</string>
+  <key>CFBundleDisplayName</key><string>NanoTube</string>
+  <key>CFBundleExecutable</key><string>NanoTube</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
@@ -49,7 +49,7 @@ swiftc -O -whole-module-optimization -parse-as-library \
   -framework Carbon \
   -framework MediaPlayer \
   -framework Network \
-  -o "$BIN" nanoyt.swift
+  -o "$BIN" nanotube.swift
 
 codesign --force --deep -s "$SIGN_ID" "$APP"
 echo "Built $APP ($(du -sh "$APP" | awk '{print $1}'))"
