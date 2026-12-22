@@ -199,7 +199,7 @@ func formatTime(_ seconds: Double) -> String {
 }
 
 func formatSpeed(_ speed: Float) -> String {
-    speed.rounded() == speed ? "\(Int(speed))x" : String(format: "%.2gx", speed)
+    speed.rounded() == speed ? "\(Int(speed))x" : String(format: "%.3gx", speed)
 }
 
 func formatViews(_ count: Int) -> String {
@@ -271,6 +271,56 @@ func isYouTubeURL(_ raw: String) -> Bool {
     guard let u = URL(string: s), let host = u.host?.lowercased() else { return false }
     let validHosts = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"]
     return validHosts.contains(host)
+}
+
+/// Parses YouTube start-time parameters (`&t=90`, `&t=1m30s`, `&t=1h2m3s`, `&start=45`, `#t=2m10s`) into seconds.
+func extractYouTubeTimestamp(from raw: String) -> Double? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isYouTubeURL(s), let comps = URLComponents(string: s) else { return nil }
+
+    let queryValue = comps.queryItems?.first(where: { $0.name == "t" || $0.name == "start" })?.value
+    let fragmentValue: String? = comps.fragment.flatMap { frag in
+        for part in frag.split(separator: "&") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && (kv[0] == "t" || kv[0] == "start") {
+                return String(kv[1])
+            }
+        }
+        return nil
+    }
+    guard let token = (queryValue ?? fragmentValue)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !token.isEmpty else {
+        return nil
+    }
+
+    if let plain = Double(token), plain.isFinite, plain > 0 {
+        return plain
+    }
+
+    var total: Double = 0
+    var numBuf = ""
+    var seenUnits = Set<Character>()
+    for ch in token {
+        if ch.isNumber || ch == "." {
+            numBuf.append(ch)
+        } else if ch == "h" || ch == "m" || ch == "s" {
+            guard !numBuf.isEmpty, !seenUnits.contains(ch), let val = Double(numBuf), val.isFinite else {
+                return nil
+            }
+            seenUnits.insert(ch)
+            switch ch {
+            case "h": total += val * 3600
+            case "m": total += val * 60
+            case "s": total += val
+            default: break
+            }
+            numBuf = ""
+        } else {
+            return nil
+        }
+    }
+    guard numBuf.isEmpty, !seenUnits.isEmpty, total > 0 else { return nil }
+    return total
 }
 
 // MARK: - Karpathy-Style Anti-Clickbait Mid-Frame Thumbnail Loader (mq2.jpg)
@@ -861,14 +911,25 @@ final class Extractor {
         // Project only the fields we need so yt-dlp skips megabytes of automatic_captions.
         let template = "%(.{id,title,channel,uploader,channel_id,channel_url,uploader_url,duration,url,http_headers,formats,chapters})#j"
         let browser = CookieBrowser.current
-        let cookieArgs = browser == .off ? [] : ["--cookies-from-browser", browser.rawValue]
-        let defaultArgs = cookieArgs + ["--no-playlist", "--no-warnings", "--print", template, url]
+        let fallbackArgs: [String]
+        if browser == .off {
+            fallbackArgs = ["--no-playlist", "--no-warnings", "--print", template, url]
+        } else {
+            // Include web_safari so authenticated/YouTube Premium sessions still get 1080p HLS (96-*)
+            // instead of DASH-only + 360p format 18.
+            fallbackArgs = [
+                "--cookies-from-browser", browser.rawValue,
+                "--no-playlist", "--no-warnings",
+                "--extractor-args", "youtube:player_client=web_safari,default",
+                "--print", template, url
+            ]
+        }
 
         func parseAndComplete(_ result: Result<Data, Error>, allowFallback: Bool) {
             switch result {
             case .failure(let err):
                 if allowFallback {
-                    self.runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
+                    self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
                 } else {
                     completion(.failure(err))
                 }
@@ -876,10 +937,27 @@ final class Extractor {
                 autoreleasepool {
                     do {
                         let info = try Self.parseTrack(data, sourceURL: url)
+                        if allowFallback && info.hlsVideo == nil {
+                            self.runYTDLP(args: fallbackArgs) { res in
+                                switch res {
+                                case .success(let fbData):
+                                    autoreleasepool {
+                                        if let fbInfo = try? Self.parseTrack(fbData, sourceURL: url) {
+                                            completion(.success(fbInfo))
+                                        } else {
+                                            completion(.success(info))
+                                        }
+                                    }
+                                case .failure:
+                                    completion(.success(info))
+                                }
+                            }
+                            return
+                        }
                         completion(.success(info))
                     } catch {
                         if allowFallback {
-                            self.runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
+                            self.runYTDLP(args: fallbackArgs) { parseAndComplete($0, allowFallback: false) }
                         } else {
                             completion(.failure(error))
                         }
@@ -888,18 +966,14 @@ final class Extractor {
             }
         }
 
-        if browser == .off {
-            // Try visionos first when unauthenticated: returns HLS directly without deno JS solver.
-            let fastArgs = [
-                "--no-playlist", "--no-warnings", "--ignore-no-formats-error",
-                "--extractor-args", "youtube:player_client=visionos",
-                "--print", template, url
-            ]
-            runYTDLP(args: fastArgs) { parseAndComplete($0, allowFallback: true) }
-        } else {
-            // visionos does not support cookies; use cookie-capable default clients directly.
-            runYTDLP(args: defaultArgs) { parseAndComplete($0, allowFallback: false) }
-        }
+        // Always try visionos first (~3s, 1080p HLS, no cookie/deno overhead).
+        // Fall back to browser cookies + web_safari only when a video is gated, private, or bot-blocked.
+        let fastArgs = [
+            "--no-playlist", "--no-warnings", "--ignore-no-formats-error",
+            "--extractor-args", "youtube:player_client=visionos",
+            "--print", template, url
+        ]
+        runYTDLP(args: fastArgs) { parseAndComplete($0, allowFallback: true) }
     }
 
     func fetchCaptions(url: String, videoId: String? = nil, completion: @escaping (Result<[CaptionCue], Error>) -> Void) {
@@ -1018,7 +1092,7 @@ final class Extractor {
     }
 
     // Matches the video's original spoken language first (manual preferred over ASR), avoiding auto-dubbed tracks and auto-translate 429s.
-    private static func pickSpokenCaptionTrack(renderer: [String: Any], tracks: [[String: Any]]) -> [String: Any]? {
+    static func pickSpokenCaptionTrack(renderer: [String: Any], tracks: [[String: Any]]) -> [String: Any]? {
         let audioTracks = renderer["audioTracks"] as? [[String: Any]] ?? []
         let defAudioIdx = (renderer["defaultAudioTrackIndex"] as? Int) ?? 0
         let defAudio = (defAudioIdx >= 0 && defAudioIdx < audioTracks.count) ? audioTracks[defAudioIdx] : audioTracks.first
@@ -1062,7 +1136,7 @@ final class Extractor {
         return bestForLang("en") ?? bestForLang("vi") ?? tracks.first(where: isManual) ?? tracks.first
     }
 
-    private static func parseJSON3(_ data: Data) -> [CaptionCue] {
+    static func parseJSON3(_ data: Data) -> [CaptionCue] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let events = root["events"] as? [[String: Any]] else { return [] }
         var cues: [CaptionCue] = []
@@ -1119,7 +1193,7 @@ final class Extractor {
             var env = ProcessInfo.processInfo.environment
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
             proc.environment = env
-            proc.standardOutput = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
             let errPipe = Pipe()
             proc.standardError = errPipe
 
@@ -1243,8 +1317,16 @@ final class Extractor {
                 return
             }
 
+            // Drain stderr concurrently to avoid a 64 KB pipe-buffer deadlock if yt-dlp emits verbose warnings.
+            var errData = Data()
+            let errGroup = DispatchGroup()
+            errGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                errGroup.leave()
+            }
             let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.wait()
             proc.waitUntilExit()
 
             if proc.terminationReason == .uncaughtSignal { return } // cancelled
@@ -1266,7 +1348,7 @@ final class Extractor {
         }
     }
 
-    private static func parseTrack(_ data: Data, sourceURL: String) throws -> TrackInfo {
+    static func parseTrack(_ data: Data, sourceURL: String) throws -> TrackInfo {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "nanoyt", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid yt-dlp JSON"])
         }
@@ -1310,8 +1392,8 @@ final class Extractor {
         let directAudioURL = (directAudios.first?["url"] as? String) ?? hlsAudioURL
 
         // 3. HLS H.264 (avc1) video tracks for hardware VideoToolbox decode
-        func bestHLSVideo(maxHeight: Int) -> VideoStream? {
-            let candidates = formats.compactMap { f -> VideoStream? in
+        func bestHLSVideo(maxHeight: Int) -> (stream: VideoStream, headers: [String: String]?)? {
+            let candidates = formats.compactMap { f -> (rank: (Int, Int, Int, Int, Double), stream: VideoStream, headers: [String: String]?)? in
                 let proto = f["protocol"] as? String ?? ""
                 let vcodec = f["vcodec"] as? String ?? ""
                 let h = f["height"] as? Int ?? 0
@@ -1319,14 +1401,23 @@ final class Extractor {
                 guard proto.contains("m3u8"), vcodec.hasPrefix("avc1"), h > 0, h <= maxHeight,
                       let url = f["url"] as? String else { return nil }
                 let acodec = f["acodec"] as? String ?? "none"
+                let isMuxed = (acodec != "none")
+                guard isMuxed || hlsAudioURL != nil else { return nil }
                 let tbr = (f["tbr"] as? Double) ?? Double(h) * 2.5
-                return VideoStream(url: url, width: w > 0 ? w : (h * 16 / 9), height: h, vcodec: vcodec, tbr: tbr, isMuxed: acodec != "none")
+                let canPairSeparate = (!isMuxed && hlsAudioURL != nil) ? 1 : 0
+                let langPref = isMuxed ? ((f["language_preference"] as? Int) ?? 0) : 10
+                let note = (f["format_note"] as? String ?? "").lowercased()
+                let isOrig = isMuxed ? (note.contains("original") ? 1 : 0) : 1
+                let stream = VideoStream(url: url, width: w > 0 ? w : (h * 16 / 9), height: h, vcodec: vcodec, tbr: tbr, isMuxed: isMuxed)
+                let hdrs = f["http_headers"] as? [String: String]
+                return ((h, canPairSeparate, langPref, isOrig, tbr), stream, hdrs)
             }
-            return candidates.sorted { ($0.height, $0.tbr) > ($1.height, $1.tbr) }.first
+            return candidates.sorted { $0.rank > $1.rank }.first.map { ($0.stream, $0.headers) }
         }
 
-        let hlsLow = bestHLSVideo(maxHeight: 480)
-        let hlsVideo = bestHLSVideo(maxHeight: 1080)
+        let hlsLow = bestHLSVideo(maxHeight: 480)?.stream
+        let hlsVideoPick = bestHLSVideo(maxHeight: 1080)
+        let hlsVideo = hlsVideoPick?.stream
 
         // 4. Progressive muxed MP4 fallback (format 18 etc.)
         let muxedMP4s = formats.filter { f in
@@ -1340,7 +1431,8 @@ final class Extractor {
         }.sorted { (($0["height"] as? Int) ?? 0) > (($1["height"] as? Int) ?? 0) }
         let fallbackMP4 = (muxedMP4s.first?["url"] as? String) ?? (root["url"] as? String)
 
-        let headers = (hlsAudios.first?["http_headers"] as? [String: String])
+        let headers = hlsVideoPick?.headers
+            ?? (hlsAudios.first?["http_headers"] as? [String: String])
             ?? (muxedMP4s.first?["http_headers"] as? [String: String])
             ?? (root["http_headers"] as? [String: String])
             ?? [:]
@@ -1370,7 +1462,7 @@ final class Extractor {
         )
     }
 
-    private static func parseVTT(_ raw: String) -> [CaptionCue] {
+    static func parseVTT(_ raw: String) -> [CaptionCue] {
         func parseTimestamp(_ s: String) -> Double? {
             let clean = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
             let parts = clean.split(separator: ":")
@@ -1393,12 +1485,12 @@ final class Extractor {
                 if !inTag { out.append(ch) }
             }
             return out
-                .replacingOccurrences(of: "&amp;", with: "&")
                 .replacingOccurrences(of: "&lt;", with: "<")
                 .replacingOccurrences(of: "&gt;", with: ">")
                 .replacingOccurrences(of: "&quot;", with: "\"")
                 .replacingOccurrences(of: "&#39;", with: "'")
                 .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&amp;", with: "&")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
@@ -1436,7 +1528,7 @@ final class Extractor {
         return cues
     }
 
-    private static func parseSearch(_ data: Data) throws -> [NavItem] {
+    static func parseSearch(_ data: Data) throws -> [NavItem] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = root["entries"] as? [[String: Any]] else {
             return []
@@ -1705,6 +1797,7 @@ final class PlayerView: NSView {
     private let scrubber = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let ticksView = ChapterTicksView()
     private let playBtn = NSButton()
+    private let qualityBadge = NSButton()
     private let speedBtn = NSButton()
     private let ccBtn = NSButton()
     private let muteBtn = NSButton()
@@ -1881,6 +1974,17 @@ final class PlayerView: NSView {
         stylePill(speedBtn, title: "1x", tip: "Playback Speed (S)", action: #selector(speedTap))
         stylePill(ccBtn, title: "CC", tip: "Toggle Subtitles (C)", action: #selector(ccTap))
 
+        qualityBadge.title = ""
+        qualityBadge.isBordered = false
+        qualityBadge.wantsLayer = true
+        qualityBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        qualityBadge.layer?.cornerRadius = 4
+        qualityBadge.contentTintColor = NSColor.white.withAlphaComponent(0.88)
+        qualityBadge.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        qualityBadge.refusesFirstResponder = true
+        (qualityBadge.cell as? NSButtonCell)?.highlightsBy = []
+        qualityBadge.isHidden = true
+
         muteBtn.target = self; muteBtn.action = #selector(muteTap)
         muteBtn.isBordered = false; muteBtn.contentTintColor = .white
         muteBtn.symbolConfiguration = .init(pointSize: 12.5, weight: .semibold)
@@ -1896,7 +2000,7 @@ final class PlayerView: NSView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, ccBtn, speedBtn, muteBtn])
+        let controlsRow = NSStackView(views: [backBtn, playBtn, fwdBtn, timeLabel, spacer, qualityBadge, ccBtn, speedBtn, muteBtn])
         controlsRow.spacing = 7
         controlsRow.alignment = .centerY
 
@@ -1909,6 +2013,7 @@ final class PlayerView: NSView {
         bottomBar.addSubview(vStack)
 
         NSLayoutConstraint.activate([
+            qualityBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
             ccBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
             speedBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 32),
             vStack.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
@@ -2101,7 +2206,7 @@ final class PlayerView: NSView {
         }
     }
 
-    func update(title: String, chapterText: String?, elapsed: Double, duration: Double, playing: Bool, speed: Float, ccOn: Bool, ccLoading: Bool, muted: Bool, volume: Float) {
+    func update(title: String, chapterText: String?, elapsed: Double, duration: Double, playing: Bool, speed: Float, ccOn: Bool, ccLoading: Bool, muted: Bool, volume: Float, videoSize: CGSize, usingFallback: Bool) {
         titleLabel.stringValue = title
         if let chapterText { chapterLabel.stringValue = chapterText }
         self.duration = duration
@@ -2110,6 +2215,18 @@ final class PlayerView: NSView {
         }
         timeLabel.stringValue = "\(formatTime(elapsed)) / \(formatTime(duration))"
         playBtn.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: "Play/Pause")
+        let vw = Int(round(videoSize.width)), vh = Int(round(videoSize.height))
+        let shortSide = min(vw, vh)
+        if shortSide > 0 {
+            qualityBadge.isHidden = false
+            qualityBadge.title = "\(shortSide)p"
+            let isHD = shortSide >= 720
+            qualityBadge.contentTintColor = isHD ? NSColor.white.withAlphaComponent(0.88) : NSColor.systemOrange
+            qualityBadge.layer?.backgroundColor = (isHD ? NSColor.white.withAlphaComponent(0.14) : NSColor.systemOrange.withAlphaComponent(0.24)).cgColor
+            qualityBadge.toolTip = "Live video: \(vw)×\(vh)" + (usingFallback ? " (MP4 fallback)" : " (HLS)")
+        } else {
+            qualityBadge.isHidden = true
+        }
         speedBtn.title = formatSpeed(speed)
         ccBtn.title = ccLoading ? "…" : "CC"
         ccBtn.layer?.backgroundColor = (ccOn ? NSColor.systemRed.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.18)).cgColor
@@ -3312,7 +3429,10 @@ final class PlayerController {
                     self.videoView.setLoading(false, message: err.localizedDescription)
                 case .success(let info):
                     self.track = info
-                    let startPos = resumeAt ?? WatchLedger.shared.savedResumePosition(for: info.videoId) ?? 0
+                    let urlTimestamp = extractYouTubeTimestamp(from: url).map { ts in
+                        info.duration > 2 ? min(ts, info.duration - 1) : ts
+                    }
+                    let startPos = resumeAt ?? urlTimestamp ?? WatchLedger.shared.savedResumePosition(for: info.videoId) ?? 0
                     WatchLedger.shared.beginSession(track: info, startPosition: startPos)
                     self.videoView.setChapters(info.chapters, duration: info.duration)
                     self.videoView.setLoading(true, message: startPos > 10 ? "Resuming at \(formatTime(startPos))..." : "Buffering...")
@@ -3344,7 +3464,8 @@ final class PlayerController {
 
     private func desiredBufferDuration() -> TimeInterval {
         let rate = Double(speeds[speedIndex])
-        return (mode == .audioPill) ? max(2.0, rate * 1.5) : max(2.5, rate * 2.0)
+        // Keep ~15s of wall-clock cushion (2–3 YouTube HLS segments) ahead of playback to absorb network jitter.
+        return (mode == .audioPill) ? max(10.0, rate * 10.0) : max(15.0, rate * 15.0)
     }
 
     private func debugLog(_ msg: String) {
@@ -3685,11 +3806,14 @@ final class PlayerController {
             } else {
                 chapterText = nil
             }
+            let sz = player.currentItem?.presentationSize ?? .zero
+            let videoSize: CGSize = (sz.width > 0 && sz.height > 0) ? sz : .zero
             videoView.update(
                 title: title, chapterText: chapterText, elapsed: elapsed, duration: dur,
                 playing: playing, speed: speed,
                 ccOn: captionsEnabled, ccLoading: captionsLoading,
-                muted: player.isMuted, volume: player.volume
+                muted: player.isMuted, volume: player.volume,
+                videoSize: videoSize, usingFallback: usingFallback
             )
             videoView.setCaption(captionBanner ?? activeCaption(at: elapsed))
         } else {
@@ -3870,8 +3994,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+#if !NANOYT_TESTING
+@main
+private enum NanoYTApp {
+    private static let delegate = AppDelegate()
+
+    static func main() {
+        let app = NSApplication.shared
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}
+#endif

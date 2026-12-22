@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP="NanoYT.app"
 BIN="$APP/Contents/MacOS/NanoYT"
-VERSION="${NANOYT_VERSION:-0.1.1}"
+VERSION="${NANOYT_VERSION:-0.2.0}"
 SIGN_ID="${SIGN_IDENTITY:--}"
 
 rm -rf "$APP"
@@ -43,7 +43,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 
-swiftc -O -whole-module-optimization \
+swiftc -O -whole-module-optimization -parse-as-library \
   -framework AppKit \
   -framework AVFoundation \
   -framework Carbon \
